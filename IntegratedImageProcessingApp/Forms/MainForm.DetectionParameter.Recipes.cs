@@ -268,7 +268,7 @@ namespace IntegratedImageProcessingApp.Forms
             }
         }
 
-        private void CreateNewDetectionParameter()
+        private async void CreateNewDetectionParameter()
         {
             DialogResult confirm = MessageBox.Show(
                 this,
@@ -288,6 +288,7 @@ namespace IntegratedImageProcessingApp.Forms
             string settingsPath = Path.Combine(
                 AppDomain.CurrentDomain.BaseDirectory, "SystemParameters.ini");
             string temporaryPath = settingsPath + ".new-" + Guid.NewGuid().ToString("N") + ".tmp";
+            IDisposable transition = null;
             var blankSettings = new SystemParameterSettings
             {
                 LastImagePath = systemParameters == null
@@ -297,6 +298,8 @@ namespace IntegratedImageProcessingApp.Forms
             bool settingsSaved = false;
             try
             {
+                transition = await EnterDetectionRecipeTransitionAsync();
+                blankSettings.LastImagePath = systemParameters.LastImagePath;
                 new SystemParameterIniService(temporaryPath).Save(blankSettings);
                 if (File.Exists(settingsPath))
                 {
@@ -317,6 +320,10 @@ namespace IntegratedImageProcessingApp.Forms
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Information);
             }
+            catch (OperationCanceledException)
+            {
+                statusLabel.Text = "已取消新建參數；原設定保留，舊運算已安全結束。";
+            }
             catch (Exception exception)
             {
                 statusLabel.Text = "新建檢測參數失敗：" + exception.Message;
@@ -331,6 +338,7 @@ namespace IntegratedImageProcessingApp.Forms
             }
             finally
             {
+                if (transition != null) transition.Dispose();
                 try
                 {
                     if (File.Exists(temporaryPath))
@@ -477,11 +485,9 @@ namespace IntegratedImageProcessingApp.Forms
             DetectionRecipeCatalogEntry entry)
         {
             SystemParameterSettings imported;
-            string recipeFilePath;
             try
             {
-                recipeFilePath = catalog.GetParameterFilePath(entry);
-                imported = new SystemParameterIniService(recipeFilePath).Load();
+                imported = catalog.LoadRecipeSettings(entry);
                 if (!IsSupportedDetectionParameterPackage(imported))
                 {
                     throw new InvalidDataException(
@@ -516,9 +522,12 @@ namespace IntegratedImageProcessingApp.Forms
             imported.ActiveDetectionRecipeId = entry.Id;
             string settingsPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "SystemParameters.ini");
             string temporarySettingsPath = settingsPath + ".recipe-" + Guid.NewGuid().ToString("N") + ".tmp";
+            IDisposable transition = null;
             bool settingsSaved = false;
             try
             {
+                transition = await EnterDetectionRecipeTransitionAsync();
+                imported.LastImagePath = systemParameters.LastImagePath;
                 new SystemParameterIniService(temporarySettingsPath).Save(imported);
                 if (File.Exists(settingsPath)) File.Replace(temporarySettingsPath, settingsPath, null);
                 else File.Move(temporarySettingsPath, settingsPath);
@@ -527,6 +536,11 @@ namespace IntegratedImageProcessingApp.Forms
                 ApplyImportedDetectionParameterSettings(
                     imported,
                     imported.ObjectDetectionParameters[0].Id);
+            }
+            catch (OperationCanceledException)
+            {
+                SetCameraInspectionStatus("已取消載入 Recipe；原設定保留，舊運算已安全結束。");
+                return;
             }
             catch (Exception exception)
             {
@@ -542,6 +556,7 @@ namespace IntegratedImageProcessingApp.Forms
             }
             finally
             {
+                if (transition != null) transition.Dispose();
                 if (File.Exists(temporarySettingsPath)) File.Delete(temporarySettingsPath);
             }
 
@@ -551,6 +566,12 @@ namespace IntegratedImageProcessingApp.Forms
         }
 
         private async Task ReprocessAppliedDetectionRecipeAsync(
+            string recipeName, string parameterId)
+        {
+            await RunTrackedInspectionOperationAsync(() => ReprocessAppliedDetectionRecipeCoreAsync(recipeName, parameterId));
+        }
+
+        private async Task ReprocessAppliedDetectionRecipeCoreAsync(
             string recipeName,
             string parameterId)
         {
@@ -590,7 +611,7 @@ namespace IntegratedImageProcessingApp.Forms
                     .Any(core => core.Enabled);
             bool frequency2Enabled = parameter.DefectFrequency2Settings != null &&
                 parameter.DefectFrequency2Settings.Enabled;
-            if (!hasEnabledCore && !parameter.DefectFrequencyEnabled && !frequency2Enabled)
+            if (!hasEnabledCore && !parameter.DefectFrequencyEnabled && !frequency2Enabled && !parameter.VisionAutoEnabled)
             {
                 ReportAppliedRecipeProcessingFailure(recipeName, "目前沒有啟用任何缺陷條件。");
                 return;
@@ -653,7 +674,8 @@ namespace IntegratedImageProcessingApp.Forms
                 }
 
                 statusLabel.Text = "前置影像處理完成；正在執行所有啟用的缺陷條件...";
-                await RunObjectDetectionDefectProcessingAsync(parameter.Id, null);
+                if (hasEnabledCore || parameter.DefectFrequencyEnabled || frequency2Enabled)
+                    await RunObjectDetectionDefectProcessingAsync(parameter.Id, null);
                 EnsureDetectionRecipeGenerationIsCurrent(recipeGeneration, cancellationToken);
                 EnsureAppliedRecipeDefectResultsCompleted(parameter);
 
@@ -664,7 +686,9 @@ namespace IntegratedImageProcessingApp.Forms
                     leftImageTabControl.SelectedTab =
                         objectDetectionDefectDisplayTabPages[ObjectDetectionDefectIntegratedDisplayIndex];
                 }
-                statusLabel.Text = "Recipe「" + recipeName + "」已套用，影像處理與全部啟用的缺陷檢測均已完成。";
+                statusLabel.Text = parameter.VisionAutoEnabled
+                    ? "Recipe「" + recipeName + "」已套用；逐片 VisionAuto 判定位於結果確認與自動檢測。"
+                    : "Recipe「" + recipeName + "」已套用，影像處理與全部啟用的缺陷檢測均已完成。";
             }
             catch (OperationCanceledException)
             {

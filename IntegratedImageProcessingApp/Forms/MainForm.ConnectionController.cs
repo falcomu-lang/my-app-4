@@ -19,10 +19,12 @@ namespace IntegratedImageProcessingApp.Forms
             public bool CameraConnected;
             public bool IsCapturing;
             public bool IsInspecting;
+            public bool HasStationStatus;
             public bool JudgementComplete;
             public string Status;
             public string RecipeName;
             public DateTime? ResultAtUtc;
+            public InspectionTcpMessage DisplayedResult;
             public List<InspectionTcpObjectResult> Objects = new List<InspectionTcpObjectResult>();
             public Panel Card;
             public Label ConnectionLabel;
@@ -80,9 +82,7 @@ namespace IntegratedImageProcessingApp.Forms
         private int connectionControllerConnectInFlight;
         private long lastStationStatusPublishUtcTicks;
         private long lastRemoteCameraSequence;
-        private DateTime? lastCameraInspectionCompletedUtc;
-        private bool isParameterResultReviewSnapshotForTcp;
-        private DateTime? parameterResultReviewTcpResultAtUtc;
+        private InspectionTcpMessage latestPublishedInspectionResult;
         private IPAddress inspectionTcpListenerAddress;
         private int inspectionTcpListenerPort;
         private bool inspectionTcpListenerActive;
@@ -91,8 +91,9 @@ namespace IntegratedImageProcessingApp.Forms
         private readonly Dictionary<int, InspectionTcpMessage> inspectionTcpLatestReceivedResultByStation =
             new Dictionary<int, InspectionTcpMessage>();
         private bool inspectionTcpLatestReceivedResultsLoaded;
-        private long latestCameraInspectionSequenceForTcp;
-        private string parameterResultReviewTcpResultId;
+        private bool inspectionTcpArchiveReadInProgress;
+        private List<string> inspectionTcpArchiveRetryPaths;
+        private DateTime inspectionTcpArchiveRetryAtUtc;
 
         private void EnsureConnectionControllerSettingsLoaded()
         {
@@ -521,22 +522,9 @@ namespace IntegratedImageProcessingApp.Forms
                         if (inspectionTcpLatestReceivedResultByStation.TryGetValue(
                             station.SoftwareId, out persistedResult))
                         {
-                            state.CameraConnected = false;
-                            state.IsCapturing = false;
-                            state.IsInspecting = false;
-                            state.JudgementComplete = persistedResult.JudgementComplete;
-                            state.Status = "上次結果（目前離線）" +
-                                (string.IsNullOrWhiteSpace(persistedResult.Status)
-                                    ? string.Empty : "；" + persistedResult.Status);
-                            state.RecipeName = string.IsNullOrWhiteSpace(persistedResult.RecipeName)
-                                ? persistedResult.RecipeId : persistedResult.RecipeName;
-                            state.Objects = persistedResult.Objects ?? new List<InspectionTcpObjectResult>();
-                            DateTime resultAt;
-                            if (DateTime.TryParse(persistedResult.ResultAtUtc, null,
-                                System.Globalization.DateTimeStyles.RoundtripKind, out resultAt))
-                            {
-                                state.ResultAtUtc = resultAt;
-                            }
+                            state.TcpConnected = inspectionTcpTransport != null &&
+                                inspectionTcpTransport.IsStationConnected(station.SoftwareId);
+                            ApplyArchivedStationResult(state, persistedResult);
                         }
                     }
                     state.Configuration = station;
@@ -585,29 +573,77 @@ namespace IntegratedImageProcessingApp.Forms
             }
         }
 
-        private void EnsurePersistedConnectionControllerResultsLoaded()
+        private async void EnsurePersistedConnectionControllerResultsLoaded()
         {
-            if (inspectionTcpLatestReceivedResultsLoaded) return;
-            inspectionTcpLatestReceivedResultsLoaded = true;
+            if (inspectionTcpLatestReceivedResultsLoaded || inspectionTcpArchiveReadInProgress || isInspectionShutdownRequested) return;
+            inspectionTcpArchiveReadInProgress = true;
             if (inspectionTcpResultStore == null)
             {
                 inspectionTcpResultStore = new InspectionTcpResultStore(AppDomain.CurrentDomain.BaseDirectory);
             }
             try
             {
-                foreach (InspectionTcpMessage message in inspectionTcpResultStore.LoadLatestReceivedByStation())
-                {
-                    if (message != null && message.StationId > 0)
+                var failed = new List<string>();
+                string firstError = null;
+                var messages = await Task.Run(() => inspectionTcpResultStore.LoadLatestReceivedByStation(
+                    inspectionTcpArchiveRetryPaths, (path, error) =>
                     {
-                        inspectionTcpLatestReceivedResultByStation[message.StationId] = message;
+                        failed.Add(path);
+                        if (firstError == null) firstError = System.IO.Path.GetFileName(path) + "：" + error.Message;
+                    }));
+                if (IsDisposed || isInspectionShutdownRequested) return;
+                bool cardUpdated = false;
+                foreach (InspectionTcpMessage message in messages)
+                {
+                    InspectionTcpMessage current;
+                    if (inspectionTcpLatestReceivedResultByStation.TryGetValue(message.StationId, out current) &&
+                        InspectionTcpResultStore.CompareResultOrder(message, current) <= 0) continue;
+                    inspectionTcpLatestReceivedResultByStation[message.StationId] = message;
+                    ConnectionControllerStationViewState state;
+                    if (connectionControllerStationViews.TryGetValue(message.StationId, out state))
+                    {
+                        ApplyArchivedStationResult(state, message);
+                        UpdateConnectionControllerStationCard(state);
+                        cardUpdated = true;
                     }
                 }
+                bool wasRetry = inspectionTcpArchiveRetryAtUtc != DateTime.MinValue;
+                inspectionTcpArchiveRetryPaths = failed;
+                inspectionTcpLatestReceivedResultsLoaded = failed.Count == 0;
+                if (cardUpdated) UpdateConnectionControllerSummary();
+                if (firstError != null)
+                    SetConnectionControllerStatus("上次檢測結果尚有 " + failed.Count + " 個檔案待重讀，" + firstError);
+                else if (wasRetry) UpdateConnectionControllerNetworkStatus();
             }
             catch (Exception exception)
             {
-                System.Diagnostics.Debug.WriteLine(
-                    "Unable to restore persisted controller results: " + exception);
+                if (!IsDisposed) SetConnectionControllerStatus("讀取上次檢測結果失敗，將重試：" + exception.Message);
             }
+            finally
+            {
+                inspectionTcpArchiveReadInProgress = false;
+                inspectionTcpArchiveRetryAtUtc = DateTime.UtcNow.AddSeconds(30);
+            }
+        }
+
+        private static void ApplyArchivedStationResult(ConnectionControllerStationViewState state, InspectionTcpMessage result)
+        {
+            if (ApplyConnectionControllerResult(state, result) && !state.TcpConnected)
+                state.Status = "上次結果（目前離線）" +
+                    (string.IsNullOrWhiteSpace(result.Status) ? string.Empty : "；" + result.Status);
+        }
+
+        private static bool ApplyConnectionControllerResult(ConnectionControllerStationViewState state, InspectionTcpMessage result)
+        {
+            if (state.DisplayedResult != null && InspectionTcpResultStore.CompareResultOrder(result, state.DisplayedResult) < 0)
+                return false;
+            state.DisplayedResult = result;
+            DateTime timestamp = InspectionTcpResultStore.GetOrderingTimestamp(result);
+            state.ResultAtUtc = timestamp == DateTime.MinValue ? (DateTime?)null : timestamp;
+            state.JudgementComplete = result.JudgementComplete;
+            state.RecipeName = string.IsNullOrWhiteSpace(result.RecipeName) ? result.RecipeId : result.RecipeName;
+            state.Objects = result.Objects ?? new List<InspectionTcpObjectResult>();
+            return true;
         }
 
         private Panel CreateConnectionControllerStationCard(ConnectionControllerStationViewState state)
@@ -728,10 +764,12 @@ namespace IntegratedImageProcessingApp.Forms
             state.RecipeLabel.Text = string.IsNullOrWhiteSpace(state.RecipeName)
                 ? "配方　--"
                 : "配方　" + state.RecipeName;
-            state.StatusLabel.Text = string.IsNullOrWhiteSpace(state.Status)
-                ? (state.IsInspecting ? "持續檢測中" :
-                    state.IsCapturing ? "連續取像中" : "等待站點回報")
-                : state.Status;
+            string mode = state.IsInspecting ? "持續檢測中" :
+                state.IsCapturing ? "連續取像中" : "未啟用持續檢測";
+            string status = state.Status ?? string.Empty;
+            if (state.TcpConnected && state.HasStationStatus && !status.StartsWith(mode, StringComparison.Ordinal))
+                status = string.IsNullOrWhiteSpace(status) ? mode : mode + "　" + status;
+            state.StatusLabel.Text = string.IsNullOrWhiteSpace(status) ? "等待站點回報" : status;
             RenderConnectionControllerObjectGrid(state);
         }
 
@@ -1217,6 +1255,8 @@ namespace IntegratedImageProcessingApp.Forms
         private void InspectionTcpResultRetryTimer_Tick(object sender, EventArgs e)
         {
             PublishPendingInspectionTcpResults();
+            if (isConnectionControllerPanelActive && DateTime.UtcNow >= inspectionTcpArchiveRetryAtUtc)
+                EnsurePersistedConnectionControllerResultsLoaded();
         }
 
         private void InspectionTcpTransport_PeerStateChanged(object sender, InspectionTcpPeerEventArgs e)
@@ -1232,6 +1272,9 @@ namespace IntegratedImageProcessingApp.Forms
                     if (!e.Connected)
                     {
                         inspectionTcpReliableResultPeers.Remove(e.PeerKey);
+                        inspectionTcpResultPeerIds.Remove(e.PeerKey);
+                        foreach (string receiptKey in inspectionTcpReceiptTokens.Keys.Where(key => key.StartsWith(e.PeerKey + "|", StringComparison.Ordinal)).ToList())
+                            inspectionTcpReceiptTokens.Remove(receiptKey);
                         foreach (string key in inspectionTcpResultLastSentUtcByPeerAndId.Keys
                             .Where(key => key.StartsWith(e.PeerKey + "|", StringComparison.Ordinal)).ToList())
                         {
@@ -1244,6 +1287,7 @@ namespace IntegratedImageProcessingApp.Forms
                         if (connectionControllerStationViews.TryGetValue(e.StationId.Value, out state))
                         {
                             state.TcpConnected = e.Connected;
+                            state.HasStationStatus = false;
                             if (e.Connected)
                             {
                                 state.CameraConnected = false;
@@ -1326,11 +1370,14 @@ namespace IntegratedImageProcessingApp.Forms
             }
             if (string.Equals(message.MessageType, "hello", StringComparison.OrdinalIgnoreCase))
             {
-                if (message.SupportsReliableResults)
+                if (message.SupportsReliableResults && message.SupportsResultReceipts && message.StationId >= 1 && message.StationId <= 10)
                 {
                     inspectionTcpReliableResultPeers.Add(e.PeerKey);
+                    inspectionTcpResultPeerIds[e.PeerKey] = message.StationId;
                     PublishPendingInspectionTcpResults();
                 }
+                if (message.SupportsReliableResults && !message.SupportsResultReceipts)
+                    SetCameraInspectionStatus("對方尚未支援新版結果回執；最新狀態仍傳送，可靠結果會保留待兩端更新。");
                 SendLocalStationStatusToPeer(e.PeerKey, "已連線至總控端");
                 return;
             }
@@ -1341,17 +1388,7 @@ namespace IntegratedImageProcessingApp.Forms
             }
             if (string.Equals(message.MessageType, "result-ack", StringComparison.OrdinalIgnoreCase))
             {
-                if (inspectionTcpResultStore != null &&
-                    !string.IsNullOrWhiteSpace(message.AcknowledgedResultId))
-                {
-                    inspectionTcpResultStore.Acknowledge(message.AcknowledgedResultId);
-                    string suffix = "|" + message.AcknowledgedResultId;
-                    foreach (string key in inspectionTcpResultLastSentUtcByPeerAndId.Keys
-                        .Where(key => key.EndsWith(suffix, StringComparison.Ordinal)).ToList())
-                    {
-                        inspectionTcpResultLastSentUtcByPeerAndId.Remove(key);
-                    }
-                }
+                _ = HandleInspectionResultAckAsync(e, message);
                 return;
             }
             if (string.Equals(message.MessageType, "command-ack", StringComparison.OrdinalIgnoreCase))
@@ -1418,6 +1455,8 @@ namespace IntegratedImageProcessingApp.Forms
                 {
                     inspectionTcpResultStore = new InspectionTcpResultStore(AppDomain.CurrentDomain.BaseDirectory);
                 }
+                if (!ValidateReceivedInspectionResult(eventArgs, message)) return;
+                InspectionTcpMessage acknowledgement = CreateInspectionResultAck(message);
                 await Task.Run(() => inspectionTcpResultStore.PersistReceived(message));
                 if (IsDisposed || !IsHandleCreated) return;
                 BeginInvoke(new Action(delegate
@@ -1428,7 +1467,7 @@ namespace IntegratedImageProcessingApp.Forms
                     {
                         InspectionTcpMessage currentResult;
                         if (inspectionTcpLatestReceivedResultByStation.TryGetValue(stationId, out currentResult) &&
-                            CompareInspectionTcpResultOrder(message, currentResult) < 0)
+                            InspectionTcpResultStore.CompareResultOrder(message, currentResult) < 0)
                         {
                             // Persist and ACK delayed results, but do not let an older retry
                             // replace the newer result currently shown for this station.
@@ -1445,13 +1484,7 @@ namespace IntegratedImageProcessingApp.Forms
                         UpdateConnectionControllerStationFromMessage(eventArgs, message);
                     }
                     _ = inspectionTcpTransport.SendToPeerAsync(eventArgs.PeerKey,
-                        new InspectionTcpMessage
-                        {
-                            MessageType = "result-ack",
-                            AcknowledgedResultId = message.ResultId,
-                            StationId = cameraDeviceSettings == null ? 1 : cameraDeviceSettings.SoftwareId,
-                            StationName = GetLocalStationName()
-                        });
+                        acknowledgement);
                 }));
             }
             catch (Exception exception)
@@ -1469,48 +1502,6 @@ namespace IntegratedImageProcessingApp.Forms
                 }
                 catch (InvalidOperationException) { }
             }
-        }
-
-        private static int CompareInspectionTcpResultOrder(
-            InspectionTcpMessage left,
-            InspectionTcpMessage right)
-        {
-            DateTime leftTime = GetInspectionTcpResultTimestamp(left);
-            DateTime rightTime = GetInspectionTcpResultTimestamp(right);
-            int timeComparison = leftTime.CompareTo(rightTime);
-            if (timeComparison != 0)
-            {
-                return timeComparison;
-            }
-
-            int sequenceComparison = Math.Max(0, left == null ? 0 : left.CameraSequence)
-                .CompareTo(Math.Max(0, right == null ? 0 : right.CameraSequence));
-            if (sequenceComparison != 0)
-            {
-                return sequenceComparison;
-            }
-
-            return string.Compare(
-                left == null ? null : left.ResultId,
-                right == null ? null : right.ResultId,
-                StringComparison.Ordinal);
-        }
-
-        private static DateTime GetInspectionTcpResultTimestamp(InspectionTcpMessage message)
-        {
-            if (message == null)
-            {
-                return DateTime.MinValue;
-            }
-
-            DateTime resultAt;
-            string timestamp = string.IsNullOrWhiteSpace(message.ResultAtUtc)
-                ? message.SentAtUtc
-                : message.ResultAtUtc;
-            return DateTime.TryParse(timestamp, System.Globalization.CultureInfo.InvariantCulture,
-                System.Globalization.DateTimeStyles.RoundtripKind, out resultAt)
-                ? resultAt.ToUniversalTime()
-                : DateTime.MinValue;
         }
 
         private void UpdateConnectionControllerStationFromMessage(
@@ -1544,6 +1535,7 @@ namespace IntegratedImageProcessingApp.Forms
             }
             state.TcpConnected = true;
             state.CameraConnected = message.CameraConnected;
+            state.HasStationStatus = true;
             state.IsCapturing = message.IsCapturing;
             state.IsInspecting = message.IsInspecting;
             bool hasPendingModeCommand = connectionControllerPendingCommands.Values.Any(item =>
@@ -1563,20 +1555,19 @@ namespace IntegratedImageProcessingApp.Forms
                     ReconcileConnectionControllerMode("start-inspection");
                 }
             }
-            state.JudgementComplete = message.JudgementComplete;
             state.Status = message.Status;
-            state.RecipeName = string.IsNullOrWhiteSpace(message.RecipeName)
-                ? message.RecipeId
-                : message.RecipeName;
-            DateTime resultAt;
-            if (!string.IsNullOrWhiteSpace(message.ResultAtUtc) &&
-                DateTime.TryParse(message.ResultAtUtc, null,
-                    System.Globalization.DateTimeStyles.RoundtripKind, out resultAt))
+            bool isResult = string.Equals(message.MessageType, "inspection-result", StringComparison.OrdinalIgnoreCase);
+            if (isResult || !string.IsNullOrWhiteSpace(message.ResultAtUtc) || !string.IsNullOrWhiteSpace(message.ResultId) ||
+                (message.Objects != null && message.Objects.Count > 0))
             {
-                state.ResultAtUtc = resultAt;
+                ApplyConnectionControllerResult(state, message);
             }
-            state.Objects = message.Objects ?? new List<InspectionTcpObjectResult>();
-            if (string.Equals(message.MessageType, "inspection-result", StringComparison.OrdinalIgnoreCase))
+            else if (state.DisplayedResult == null)
+            {
+                state.RecipeName = string.IsNullOrWhiteSpace(message.RecipeName) ? message.RecipeId : message.RecipeName;
+                state.JudgementComplete = message.JudgementComplete;
+            }
+            if (isResult)
             {
                 inspectionTcpLatestReceivedResultByStation[stationId] = message;
             }
@@ -1589,6 +1580,7 @@ namespace IntegratedImageProcessingApp.Forms
             InspectionTcpMessageEventArgs e,
             InspectionTcpMessage message)
         {
+            if (isInspectionShutdownRequested) return;
             string command = (message.Command ?? string.Empty).Trim().ToLowerInvariant();
             string authorizationFailure;
             if (!TryAuthorizeRemoteCommand(message, out authorizationFailure))
@@ -1886,7 +1878,7 @@ namespace IntegratedImageProcessingApp.Forms
             object sender,
             CameraCaptureApp.Services.CameraImageAcquiredEventArgs e)
         {
-            if (e == null || IsDisposed)
+            if (e == null || isInspectionShutdownRequested || IsDisposed)
             {
                 return;
             }
@@ -1959,11 +1951,6 @@ namespace IntegratedImageProcessingApp.Forms
 
         private void QueueStationStatusPublish(bool force)
         {
-            QueueStationStatusPublish(force, false);
-        }
-
-        private void QueueStationStatusPublish(bool force, bool publishInspectionResult)
-        {
             if (inspectionTcpTransport == null || IsDisposed || !IsHandleCreated)
             {
                 return;
@@ -1972,8 +1959,7 @@ namespace IntegratedImageProcessingApp.Forms
             {
                 try
                 {
-                    BeginInvoke(new Action<bool, bool>(QueueStationStatusPublish),
-                        force, publishInspectionResult);
+                    BeginInvoke(new Action<bool>(QueueStationStatusPublish), force);
                 }
                 catch (InvalidOperationException) { }
                 return;
@@ -1986,57 +1972,13 @@ namespace IntegratedImageProcessingApp.Forms
             }
             Interlocked.Exchange(ref lastStationStatusPublishUtcTicks, nowTicks);
             InspectionTcpMessage message = CreateLocalStationStatusMessage("station-status");
-            if (publishInspectionResult && cameraDeviceSettings != null &&
-                cameraDeviceSettings.AllowConnections)
-            {
-                InspectionTcpMessage resultMessage = CreateLocalStationStatusMessage("inspection-result");
-                if (!string.IsNullOrWhiteSpace(resultMessage.ResultId))
-                {
-                    try
-                    {
-                        if (inspectionTcpResultStore == null)
-                        {
-                            inspectionTcpResultStore = new InspectionTcpResultStore(
-                                AppDomain.CurrentDomain.BaseDirectory);
-                        }
-                        inspectionTcpResultStore.Enqueue(resultMessage);
-                    }
-                    catch (Exception exception)
-                    {
-                        SetCameraInspectionStatus(
-                            "檢測已完成，但 TCP 結果待送資料保存失敗：" + exception.Message);
-                    }
-                }
-            }
             _ = inspectionTcpTransport.BroadcastAsync(message);
             PublishPendingInspectionTcpResults();
         }
 
         private void PublishPendingInspectionTcpResults()
         {
-            if (inspectionTcpTransport == null || inspectionTcpResultStore == null ||
-                inspectionTcpReliableResultPeers.Count == 0)
-            {
-                return;
-            }
-
-            IList<InspectionTcpMessage> pending = inspectionTcpResultStore.LoadPending();
-            DateTime now = DateTime.UtcNow;
-            foreach (string peerKey in inspectionTcpReliableResultPeers.ToList())
-            {
-                foreach (InspectionTcpMessage message in pending)
-                {
-                    string throttleKey = peerKey + "|" + message.ResultId;
-                    DateTime lastSent;
-                    if (inspectionTcpResultLastSentUtcByPeerAndId.TryGetValue(throttleKey, out lastSent) &&
-                        (now - lastSent).TotalSeconds < 2.0)
-                    {
-                        continue;
-                    }
-                    inspectionTcpResultLastSentUtcByPeerAndId[throttleKey] = now;
-                    _ = inspectionTcpTransport.SendToPeerAsync(peerKey, message);
-                }
-            }
+            _ = PumpInspectionResultsAsync();
         }
 
         private void UpdateConnectionControllerMonitoringControls()
@@ -2057,9 +1999,8 @@ namespace IntegratedImageProcessingApp.Forms
 
         private void ResolveConnectionControllerRecipeMetadata()
         {
-            string recipeId = systemParameters == null
-                ? null
-                : systemParameters.ActiveDetectionRecipeId;
+            var settings = isInspectionHistoryRerunActive ? inspectionHistoryPreviousSystemParameters : systemParameters;
+            string recipeId = settings == null ? null : settings.ActiveDetectionRecipeId;
             if (connectionControllerRecipeMetadataResolved &&
                 string.Equals(connectionControllerRecipeMetadataId, recipeId, StringComparison.Ordinal))
             {
@@ -2090,18 +2031,30 @@ namespace IntegratedImageProcessingApp.Forms
             }
         }
 
-        private void PublishParameterResultReviewSnapshotToTcp()
+        private void PublishInspectionResultToTcp(ObjectDetectionResultReviewSnapshot snapshot,
+            string resultId, long cameraSequence)
         {
-            ObjectDetectionResultReviewSnapshot snapshot = objectDetectionResultReviewSnapshot;
-            if (snapshot == null || !snapshot.JudgementComplete)
+            var message = CreateLocalStationStatusMessage("inspection-result");
+            message.ResultId = resultId;
+            message.CameraSequence = cameraSequence;
+            message.ResultAtUtc = DateTime.UtcNow.ToString("o");
+            message.JudgementComplete = snapshot.JudgementComplete;
+            PopulateInspectionResult(message, snapshot);
+            latestPublishedInspectionResult = message;
+            if (cameraDeviceSettings != null && cameraDeviceSettings.AllowConnections)
             {
-                return;
+                try
+                {
+                    if (inspectionTcpResultStore == null)
+                        inspectionTcpResultStore = new InspectionTcpResultStore(AppDomain.CurrentDomain.BaseDirectory);
+                    inspectionTcpResultStore.Enqueue(message);
+                }
+                catch (Exception exception)
+                {
+                    SetCameraInspectionStatus("檢測已完成，但 TCP 結果待送資料保存失敗：" + exception.Message);
+                }
             }
-
-            isParameterResultReviewSnapshotForTcp = true;
-            parameterResultReviewTcpResultId = Guid.NewGuid().ToString("N");
-            parameterResultReviewTcpResultAtUtc = DateTime.UtcNow;
-            QueueStationStatusPublish(true, true);
+            QueueStationStatusPublish(true);
         }
 
         private void SendLocalStationStatusToPeer(string peerKey, string status)
@@ -2118,14 +2071,7 @@ namespace IntegratedImageProcessingApp.Forms
             string messageType,
             string statusOverride = null)
         {
-            ObjectDetectionResultReviewSnapshot snapshot = objectDetectionResultReviewSnapshot;
             ResolveConnectionControllerRecipeMetadata();
-            bool currentSnapshot = snapshot != null &&
-                (isParameterResultReviewSnapshotForTcp ||
-                    (string.IsNullOrWhiteSpace(snapshot.ImagePath)
-                    ? snapshot.Parameter != null
-                    : string.Equals(snapshot.ImagePath, latestCameraInspectionFramePath,
-                        StringComparison.OrdinalIgnoreCase)));
             var message = new InspectionTcpMessage
             {
                 MessageType = messageType,
@@ -2135,9 +2081,9 @@ namespace IntegratedImageProcessingApp.Forms
                 Status = statusOverride ?? (statusLabel == null ? string.Empty : statusLabel.Text),
                 CameraConnected = cameraCaptureHostControl != null && cameraCaptureHostControl.IsCameraConnected,
                 IsCapturing = remoteContinuousCaptureActive || isInspectionOverviewContinuousCaptureActive,
-                IsInspecting = remoteContinuousInspectionActive,
+                IsInspecting = remoteContinuousInspectionActive || isInspectionOverviewInspectionModeActive,
                 SupportsReliableResults = true,
-                JudgementComplete = currentSnapshot && snapshot.JudgementComplete,
+                SupportsResultReceipts = true,
                 RecipeId = string.IsNullOrWhiteSpace(connectionControllerRecipeMetadataId)
                     ? null
                     : connectionControllerRecipeMetadataId,
@@ -2147,88 +2093,92 @@ namespace IntegratedImageProcessingApp.Forms
                 Objects = new List<InspectionTcpObjectResult>()
             };
 
-            if (currentSnapshot)
+            InspectionTcpMessage result = latestPublishedInspectionResult;
+            if (result != null && messageType != "inspection-result")
             {
-                message.ResultId = isParameterResultReviewSnapshotForTcp &&
-                    !string.IsNullOrWhiteSpace(parameterResultReviewTcpResultId)
-                    ? parameterResultReviewTcpResultId
-                    : snapshot.ImagePath;
-                message.CameraSequence = isParameterResultReviewSnapshotForTcp
-                    ? 0L
-                    : Interlocked.Read(ref latestCameraInspectionSequenceForTcp);
-                if (snapshot.JudgementComplete)
-                {
-                    DateTime resultAt = isParameterResultReviewSnapshotForTcp &&
-                        parameterResultReviewTcpResultAtUtc.HasValue
-                        ? parameterResultReviewTcpResultAtUtc.Value
-                        : lastCameraInspectionCompletedUtc ?? DateTime.UtcNow;
-                    message.ResultAtUtc = resultAt.ToString("o");
-                }
-                Dictionary<int, ResultReviewDefectGrade> defectGrades = snapshot.JudgementComplete
-                    ? GetInspectionOverviewDefectGrades(snapshot)
-                    : new Dictionary<int, ResultReviewDefectGrade>();
-                Dictionary<int, ResultReviewGoodJudgementGrade> sizeGrades = snapshot.SizeGrades ??
-                    new Dictionary<int, ResultReviewGoodJudgementGrade>();
-                Dictionary<int, Point> positions = snapshot.ObjectGridPositions ??
-                    CreateObjectDetectionResultReviewObjectGridPositions(snapshot.Objects);
-                foreach (ObjectDefinitionDetectedObject detectedObject in
-                    snapshot.Objects ?? new List<ObjectDefinitionDetectedObject>())
-                {
-                    ResultReviewGoodJudgementGrade sizeGrade;
-                    if (!sizeGrades.TryGetValue(detectedObject.Number, out sizeGrade))
-                    {
-                        sizeGrade = ResultReviewGoodJudgementGrade.Pending;
-                    }
-                    ResultReviewDefectGrade defectGrade;
-                    if (!defectGrades.TryGetValue(detectedObject.Number, out defectGrade))
-                    {
-                        defectGrade = ResultReviewDefectGrade.Pending;
-                    }
-                    Point position;
-                    if (!positions.TryGetValue(detectedObject.Number, out position))
-                    {
-                        position = new Point(message.Objects.Count, 0);
-                    }
-                    ResultReviewGoodJudgementGrade combined = GetInspectionOverviewCombinedGrade(
-                        sizeGrade, defectGrade);
-                    message.Objects.Add(new InspectionTcpObjectResult
-                    {
-                        Number = detectedObject.Number,
-                        Row = Math.Max(0, position.Y),
-                        Column = Math.Max(0, position.X),
-                        SizeGrade = GetWireSizeGrade(sizeGrade),
-                        DefectGrade = GetWireDefectGrade(defectGrade),
-                        CombinedGrade = GetWireSizeGrade(combined)
-                    });
-                }
-                if (!snapshot.JudgementComplete && message.Objects.Count == 0 &&
-                    snapshot.Parameter != null && snapshot.Parameter.ColumnCount > 0 &&
-                    snapshot.Parameter.RowCount > 0)
-                {
-                    long expectedCount = (long)snapshot.Parameter.ColumnCount * snapshot.Parameter.RowCount;
-                    if (expectedCount <= 10000)
-                    {
-                        for (int number = 1; number <= expectedCount; number++)
-                        {
-                            message.Objects.Add(new InspectionTcpObjectResult
-                            {
-                                Number = number,
-                                Row = (number - 1) / snapshot.Parameter.ColumnCount,
-                                Column = (number - 1) % snapshot.Parameter.ColumnCount,
-                                SizeGrade = "Pending",
-                                DefectGrade = "Pending",
-                                CombinedGrade = "Pending"
-                            });
-                        }
-                    }
-                }
-                message.ObjectCount = message.Objects.Count;
-                message.ACount = message.Objects.Count(item => item.CombinedGrade == "A");
-                message.BCount = message.Objects.Count(item => item.CombinedGrade == "B");
-                message.NgCount = message.Objects.Count(item => item.CombinedGrade == "NG");
-                message.PendingCount = message.Objects.Count(item => item.CombinedGrade == "Pending");
+                message.ResultId = result.ResultId;
+                message.ResultAtUtc = result.ResultAtUtc;
+                message.CameraSequence = result.CameraSequence;
+                message.JudgementComplete = result.JudgementComplete;
+                message.RecipeId = result.RecipeId;
+                message.RecipeName = result.RecipeName;
+                message.Objects = result.Objects;
+                message.ObjectCount = result.ObjectCount;
+                message.ACount = result.ACount;
+                message.BCount = result.BCount;
+                message.NgCount = result.NgCount;
+                message.PendingCount = result.PendingCount;
             }
             return message;
+        }
+
+        private void PopulateInspectionResult(InspectionTcpMessage message, ObjectDetectionResultReviewSnapshot snapshot)
+        {
+            if (snapshot.SourceSettings != null) message.RecipeId = snapshot.SourceSettings.ActiveDetectionRecipeId;
+            if (!string.IsNullOrWhiteSpace(snapshot.RecipeName)) message.RecipeName = snapshot.RecipeName;
+            Dictionary<int, ResultReviewDefectGrade> defectGrades = snapshot.JudgementComplete
+                ? GetInspectionOverviewDefectGrades(snapshot)
+                : new Dictionary<int, ResultReviewDefectGrade>();
+            Dictionary<int, ResultReviewGoodJudgementGrade> sizeGrades = snapshot.SizeGrades ??
+                new Dictionary<int, ResultReviewGoodJudgementGrade>();
+            Dictionary<int, Point> positions = snapshot.ObjectGridPositions ??
+                CreateObjectDetectionResultReviewObjectGridPositions(snapshot.Objects);
+            foreach (ObjectDefinitionDetectedObject detectedObject in
+                snapshot.Objects ?? new List<ObjectDefinitionDetectedObject>())
+            {
+                ResultReviewGoodJudgementGrade sizeGrade;
+                if (!sizeGrades.TryGetValue(detectedObject.Number, out sizeGrade))
+                {
+                    sizeGrade = ResultReviewGoodJudgementGrade.Pending;
+                }
+                ResultReviewDefectGrade defectGrade;
+                if (!defectGrades.TryGetValue(detectedObject.Number, out defectGrade))
+                {
+                    defectGrade = ResultReviewDefectGrade.Pending;
+                }
+                Point position;
+                if (!positions.TryGetValue(detectedObject.Number, out position))
+                {
+                    position = new Point(message.Objects.Count, 0);
+                }
+                ResultReviewGoodJudgementGrade combined = GetInspectionOverviewCombinedGrade(
+                    sizeGrade, defectGrade);
+                message.Objects.Add(new InspectionTcpObjectResult
+                {
+                    Number = detectedObject.Number,
+                    Row = Math.Max(0, position.Y),
+                    Column = Math.Max(0, position.X),
+                    SizeGrade = GetWireSizeGrade(sizeGrade),
+                    DefectGrade = GetWireDefectGrade(defectGrade),
+                    CombinedGrade = GetWireSizeGrade(combined)
+                });
+            }
+            if (!snapshot.JudgementComplete && message.Objects.Count == 0 &&
+                snapshot.Parameter != null && snapshot.Parameter.ColumnCount > 0 &&
+                snapshot.Parameter.RowCount > 0)
+            {
+                long expectedCount = (long)snapshot.Parameter.ColumnCount * snapshot.Parameter.RowCount;
+                if (expectedCount <= 10000)
+                {
+                    for (int number = 1; number <= expectedCount; number++)
+                    {
+                        message.Objects.Add(new InspectionTcpObjectResult
+                        {
+                            Number = number,
+                            Row = (number - 1) / snapshot.Parameter.ColumnCount,
+                            Column = (number - 1) % snapshot.Parameter.ColumnCount,
+                            SizeGrade = "Pending",
+                            DefectGrade = "Pending",
+                            CombinedGrade = "Pending"
+                        });
+                    }
+                }
+            }
+            message.ObjectCount = message.Objects.Count;
+            message.ACount = message.Objects.Count(item => item.CombinedGrade == "A");
+            message.BCount = message.Objects.Count(item => item.CombinedGrade == "B");
+            message.NgCount = message.Objects.Count(item => item.CombinedGrade == "NG");
+            message.PendingCount = message.Objects.Count(item => item.CombinedGrade == "Pending");
         }
 
         private static string GetWireSizeGrade(ResultReviewGoodJudgementGrade grade)

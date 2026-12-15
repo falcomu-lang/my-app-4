@@ -2,17 +2,45 @@
 
 本 repository 是以 Windows WinForms 為主的灰階線掃描影像檢測程式，包含本機相機取像、物件搜尋、Recipe、尺寸與缺陷判定、結果總覽、歷史資料及 TCP/IP 總控／被控通訊。
 
-- 文件核對日期：2026-11-04
-- 程式基準：2026-11-04 工作目錄（含未提交修改；沒有對應 commit）
+**下載與交接。** Windows x64 執行版、離線建置相依檔與操作手冊可從 [GitHub Release](https://github.com/falcomu-lang/my-app-4/releases/tag/handoff-2026-12-09-direct-sdk) 下載。解壓後先讀取 `00_先讀我.txt`，再開啟 `Release\IntegratedImageProcessingApp.exe`。工程接手請閱讀 [PROJECT_HANDOFF.md](PROJECT_HANDOFF.md)。
+
+在「缺陷量測設定 → 外部 Recipe」可讀取 VisionAuto 的 JSON 配方，選取已定義的缺陷 ROI，並按「執行 ROI 試檢」查看原圖上的缺陷框。勾選「納入自動檢測與逐片判定」後，正式 SDK 的結果會併入結果確認、相機檢測、歷史與 TCP。隨附的 VisionAuto v0.8.20.0 模擬 SDK 可供試檢，自動檢測會將其外部判定列為待確認。部署方式見 [專案交接說明](PROJECT_HANDOFF.md#visionauto-sdk-部署)。
+
+「外部 Recipe」位於「結果整合」前一頁。「結果整合 → 缺陷合併方式 → 納入外部 Recipe 缺陷框」預設勾選，可依合併距離把同一片的外部框與內建缺陷合成一組。變更選項後按「套用」。
+
+管理者可在「全域設定 → 內部參數 → VisionAuto SDK（參考 DLL 資料夾）」輸入或瀏覽 SDK 目錄。套用後從下次載入或檢測生效；留白時沿用環境變數或執行檔旁的 `VisionAuto`。
+
+毫米量測需要有效的 X、Y 軸校正值。缺少校正時，尺寸欄顯示「待確認」。一般缺陷核心會逐片確認實際檢查範圍，缺少有效像素且未檢出 NG 的物件也會列為「待確認」。歷史頁可用滑鼠或方向鍵選取批次；明細在背景載入，讀取失敗時可點選同一筆重試。
+
+可在啟動後直接進入「參數結果確認」載入小圖。頁首彙總每片的尺寸與缺陷品級：任一片 NG 顯示「不良」，其餘批次只要有待確認就顯示「待確認」，全數通過才顯示「良品」。
+
+點選物件可查看缺陷明細。一般核心的有效檢查像素為 0 時，明細會標示「待確認」並顯示原因。總控站點卡片會顯示站點目前的持續檢測模式，涵蓋從本機總覽和遠端啟動的檢測。
+
+TCP 檢測結果會逐站記錄簽收。重啟後只向尚未簽收的已登記站台補送。全部簽收後若檔案被鎖住，發送端會在解鎖後自動清理，即使接收站已離線也能完成。
+
+總控頁會從封存恢復各站最新的檢測結果。檔案暫時讀不到時，可重新開啟總控頁立即重讀，或停留在頁面等候自動重試。歷史補寫出現異常時，狀態列會顯示原因，該輪的批次或檔名可在 `history/last-recovery-errors.txt` 查閱。
+
+- 2026-12-09 接手入口：[目前工作目錄、兩個專案與驗證狀態](PROJECT_HANDOFF.md#下一位-ai-從這裡接手)。較早的架構盤點與分數依各文件日期判讀。
+- 無相機時可用產品原圖執行逐片確認。[VisionAuto 正式 SDK 部署與離線操作手冊](docs/VISIONAUTO_OPERATOR_GUIDE.md)涵蓋兩種 Recipe、ROI 試檢、正式判定與歷史對帳。
 - 完整架構、流程、檔案職責、風險與拆檔建議：[PROJECT_HANDOFF.md](PROJECT_HANDOFF.md)
 - 操作手冊、功能規格、目前／目標架構與驗收清單：[docs 文件入口](docs/README.md)
 - 完整程式架構檢視（2026-11-04 靜態快照，早於本次 TCP 驗證與平行排程調整）：[ARCHITECTURE_REVIEW.md](ARCHITECTURE_REVIEW.md)
+
+2026-11-05 已依 review 加入風險修正（含可取消關閉、歷史 pending 補寫、收件內容索引及每次檢測的完整設定快照），詳見 [修正對照與相容性](docs/REVIEW_REMEDIATION_2026-11-05.md)。原 57 分報告是修正前快照；可靠 TCP 回執需要兩端一起更新。
+
+執行確認與相機檢測在開始時複製整份檢測設定及設備精度，供本次物件搜尋、尺寸、平場與缺陷運算使用；歷史保存相同版本。執行中編輯的設定供下一次使用；明確換圖或套用另一份 Recipe 仍依既有規則取消舊工作。這項隔離仍由 MainForm 協調，尚未抽成獨立檢測引擎。
+
+本輪另修正結果確認運算中的切頁交接：隱藏頁面不再作為本次工作中止條件。套用 Recipe／新建參數／進入歷史重跑前，先取消並等待已追蹤的影像工作與 UI 收尾，再替換設定及清理快取；等待期間暫停新檢測接納。詳見 [執行生命週期修正與待驗收項目](docs/EXECUTION_VALIDATION_2026-11-05.md)。
+
+一般讀圖與結果確認載圖也已接入安全切換。舊工作尚未退出時，等待視窗顯示耗時及追蹤工作數，可取消待執行的變更；取消仍需等舊工作安全結束，原生運算不會被強制釋放。大圖預覽 Bitmap 採明確移交所有權，過期結果不重新放回快取。
+
+開啟影像檔時，八個顯示控制項共用一份原圖，各自保有縮放與平移位置。小圖共用解碼後的點陣圖，大圖共用分區讀取來源。程式先準備新來源及大圖所需的灰階資料，成功交換八個顯示來源後才更新路徑並清理舊結果。準備失敗時，原圖與舊結果仍可使用。
 
 ## 操作與規格文件
 
 [最新程式碼深度審查 HTML](docs/CODE_DEEP_REVIEW_CURRENT.html)：2026-11-04 重新掃描 111 個 C# 檔，20 面向合計 57／100。報告內附當前來源指紋、已修補項目與 10 項目前風險；這是工程成熟度評估，不是設備檢出率或驗收證明。
 
-[操作手冊](docs/USER_MANUAL.md)涵蓋 Recipe、物件搜尋、尺寸、平場、缺陷、相機、歷史與總控；[功能規格書](docs/SYSTEM_SPECIFICATION.md)記錄實際判定、預設值、儲存與 TCP/IP 合約。Word／PDF 仍是文件 1.1 匯出快照，最新 1.2 內容以 Markdown 為準，重新匯出前請勿把 Word／PDF 視為同步版。
+整套軟體的操作手冊 1.3 已於 2026-12-09 更新。17 章涵蓋無相機載圖、相機生產、建立產品 Recipe、逐片尺寸與缺陷、歷史與多站總控。[線上閱讀原稿](docs/USER_MANUAL.md) · [列印版 PDF](docs/exports/USER_MANUAL.pdf) · [可編輯 Word](docs/exports/USER_MANUAL.docx)。另見[功能規格書](docs/SYSTEM_SPECIFICATION.md)，其 Word／PDF 為規格書 1.1 匯出快照。
 
 [目前架構](docs/CURRENT_ARCHITECTURE.md)、[目標架構與遷移](docs/TARGET_ARCHITECTURE.md)、[已知限制與驗收](docs/VALIDATION_AND_LIMITATIONS.md)分別記錄現況、建議與尚待驗證的工作。文件版本不是產品版本號。最近更新包括遠端命令選擇性 HMAC 驗證、應用程式平行迴圈共同工作上限，以及 TCP 結果持久佇列狀態校正。
 
@@ -27,7 +55,7 @@
 | 找物件 | 前處理、影像處理、影像關聯、區塊整合與物件定義流程。 |
 | 檢測參數／Recipe | 多參數管理、匯入／套用／更新／另存及參數結果確認。 |
 | 尺寸判定 | 依參數指定 MASK 量測，可使用全域 X/Y mm-per-pixel；A 未通過時再判 B，否則 NG。 |
-| 缺陷判定 | 平場影像與條件一至六，共七個一般核心；另有頻域異常一、二及結果整合。 |
+| 缺陷判定 | 平場影像與條件一至六、頻域異常一與二，以及選用的 VisionAuto 原圖 ROI 檢測，結果按物件整合。 |
 | 結果確認 | 物件搜尋、尺寸與缺陷運算、顯示與記憶體快照。切換主頁時可保留結果；程式關閉後不保留此工作階段快照。 |
 | 檢測總覽 | 顯示原始大圖及逐片尺寸、缺陷、綜合狀態；相機可連續取像或持續檢測。 |
 | 歷史資料 | 每日 SQLite 檢測紀錄、逐物件明細、日期／Recipe／狀態查詢，以及以當時參數快照重新檢測。 |
@@ -40,6 +68,7 @@
 ## 角色切換與密碼
 
 - 左下「目前的角色」顯示已套用的角色。下拉選單只是候選值，按「套用」才會變更角色與可見功能。
+- 下次啟動會直接恢復上次已套用的角色，四種角色都免輸入啟動密碼。第一次使用或保存的角色值無法辨識時，以操作員開啟。
 - 操作員切換到工程師、管理者、總監控模式時，分別要求 `[Password]` 的 `Engineer`、`Admin`、`Monitor` 密碼；切換到操作員通常免密碼，但從總監控模式切回操作員必須輸入 `op0000`（設定鍵為 `operator`）。
 - 密碼視窗按取消或輸入錯誤時，仍維持原角色；只有成功套用才保存 `LastSelectedRole`。
 - 預設密碼位於主程式執行目錄的 `SystemParameters.ini`：`operator=op0000`、`Engineer=engineer0000`、`Admin=admin0000`、`Monitor=monitor0000`。根目錄的同名檔是輸出目錄缺檔時使用的初始檔。設定服務保存檢測參數、建立空白參數或套用 Recipe 時會保留此區段。
@@ -63,7 +92,7 @@
 
 「頻域異常」目前使用掃描視窗的加窗能量和可選鄰格比較，沒有 FFT／DFT。紋理異常與自動方向線分析已移除。
 
-仍需注意：總覽切頁時持續取像／檢測是否完整運作尚待實機驗收；歷史快照尚未保存當時設備精度；TCP 尚無 TLS，狀態與結果訊息也未做來源認證。TCP 命令驗證與平行工作上限雖已接入程式，仍需依 docs 驗收與已知限制做多機和負載驗收。
+仍需注意：總覽切頁時持續取像／檢測是否完整運作尚待實機驗收；歷史已保存並套用設備精度快照，舊資料缺少精度時拒絕重跑；TCP 尚無 TLS，狀態與結果訊息也未做來源認證。TCP 命令驗證與平行工作上限雖已接入程式，仍需依 docs 驗收與已知限制做多機和負載驗收。
 
 ### TCP 命令驗證與平行工作上限
 
@@ -74,10 +103,13 @@
 
 ## 歷史紀錄
 
+- 歷史批次完成接納時，判定、物件明細與 Recipe 快照已存到磁碟。開機及運行期間每 30 秒會在背景檢查待補寫紀錄。佇列滿載時，狀態列會顯示未接納批次的 ID，拒收原因保存在 `history/rejected/yyyyMMdd/批次ID.txt`。若磁碟連拒收檔都無法寫入，狀態列會同時顯示此錯誤。
+- 檢視歷史紀錄時，新保存或補寫的批次若符合已套用的日期、Recipe 與狀態，會按檢測時間插入清單並更新統計。正在查看的批次及其尺寸、缺陷明細會保留。
 - 相機檢測完成或待確認的結果會寫入主程式根目錄下 history/yyyyMMdd.db。
 - 手動「參數結果確認」的結果，須在全域設定 > 內部參數 > 歷史紀錄中啟用「執行確認後新增歷史資料」並套用；「保留參數結果確認的圖片」獨立控制是否另存圖片副本。關閉圖片保存時仍記錄判定與明細，但該筆不能用歷史原圖重新檢測。
 - 歷史紀錄包含整張檢測統計、逐物件判定與尺寸／缺陷明細；Recipe 快照以 SHA-256 去重，放在 history/recipe-snapshots。
-- 相機原圖位於 CameraCapture/yyyyMMdd；外部載入圖片若需歷史重跑，會複製到 snapshot/yyyyMMdd。歷史記錄保存相對路徑以連結圖片與參數快照。
+- 手動載圖時，程式會在 Windows 暫存目錄固定一份原始檔內容，供畫面、檢測及歷史封存共用。原始檔名被下一張圖覆寫後，已載入的影像仍可保存到 snapshot/yyyyMMdd。相機取像的原圖位於 CameraCapture/yyyyMMdd。
+- 離開歷史重跑的結果確認頁時，程式會恢復進入前的原圖、Recipe 與校正設定。重跑只供本機比對。TCP 的相機檢測結果保留影格序號，手動確認各自使用新的結果 ID。
 - 歷史重跑會以紀錄中的 ParameterId 從當時 Recipe 快照選定參數。舊紀錄若沒有 ParameterId，只有快照恰有一個參數時才可安全推定；多參數時拒絕猜測。
 
 ## 執行目錄中的主要資料
@@ -100,10 +132,13 @@
 
 ## 建置
 
-需要 Visual Studio／MSBuild、.NET Framework 4.7.2 Developer Pack、NuGet 套件、Sapera SDK managed assembly，以及 LSI 米輪 x64 native DLL。Solution 組態雖使用 Any CPU，兩個專案實際都設定為 x64。SDK 預設路徑指向相鄰的使用者專案資料夾；換開發機時請覆寫：
+需要 Visual Studio／MSBuild、.NET Framework 4.7.2 Developer Pack、NuGet 套件、Sapera SDK managed assembly，以及 LSI 米輪 x64 native DLL。方案組態為 Any CPU，主程式與相機模組均以 x64 建置。主程式直接呼叫 VisionAuto SDK DLL。Sapera 與 LSI 的預設路徑指向相鄰的使用者專案資料夾，換開發機時可覆寫。
+
+從 GitHub 取得原始碼時，先依 `IntegratedImageProcessingApp\packages.config` 還原 NuGet 套件。再將上方 Release 的交接 ZIP 解壓到獨立資料夾，將下方 `C:\AOI\handoff\Release` 換成解壓後的實際路徑。此資料夾包含此版建置使用的相機、米輪與 VisionAuto 模擬 SDK 參考檔。
 
 ~~~powershell
-msbuild .\MyApp4.sln /t:Build /p:Configuration=Debug /p:Platform="Any CPU" /p:CameraSdkDirectory="C:\path\to\Sapera" /p:LsiNativeDirectory="C:\path\to\LSI\x64"
+$runtime = (Resolve-Path 'C:\AOI\handoff\Release').Path
+msbuild .\MyApp4.sln /t:Build /p:Configuration=Debug '/p:Platform=Any CPU' "/p:CameraSdkDirectory=$runtime" "/p:LsiNativeDirectory=$runtime" "/p:VisionAutoSdkDirectory=$runtime\VisionAuto"
 ~~~
 
 這是舊式 .NET Framework 專案，C# 檔案使用 csproj 明確 Compile 清單。新增 .cs 檔時必須加入對應專案檔。Repository 沒有獨立自動化測試專案。硬體與影像品質仍需在目標設備和代表性影像上驗收。

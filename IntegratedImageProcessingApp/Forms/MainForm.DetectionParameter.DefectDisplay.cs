@@ -347,10 +347,13 @@ namespace IntegratedImageProcessingApp.Forms
             if (IsActiveObjectDetectionResultReviewSnapshot(parameter))
             {
                 ImageDisplayControl snapshotDisplay = GetObjectDetectionDefectDisplayControl(activeIndex);
+                var snapshot = objectDetectionResultReviewSnapshot;
+                bool useOriginal = activeIndex == ObjectDetectionDefectIntegratedDisplayIndex && snapshot.VisionResults != null &&
+                    snapshot.CorrectedLargeSource == null && snapshot.CorrectedBitmap == null;
                 SetObjectDetectionResultReviewBaseImage(
                     snapshotDisplay,
-                    objectDetectionResultReviewSnapshot.CorrectedLargeSource,
-                    objectDetectionResultReviewSnapshot.CorrectedBitmap);
+                    useOriginal ? snapshot.OriginalLargeSource : snapshot.CorrectedLargeSource,
+                    useOriginal ? snapshot.OriginalBitmap : snapshot.CorrectedBitmap);
                 if (snapshotDisplay != null)
                 {
                     objectDetectionDefectDisplayParameterIds[activeIndex] = parameter.Id;
@@ -400,6 +403,24 @@ namespace IntegratedImageProcessingApp.Forms
                     ShowObjectDetectionDefectDisplayPlaceholder(null);
                     return;
                 }
+            }
+
+            if (activeIndex == ObjectDetectionDefectIntegratedDisplayIndex && parameter.DefectIntegrationIncludeVisionAuto &&
+                GetCurrentVisionTrial(parameter) != null && !isObjectDetectionResultReviewRunning)
+            {
+                var display = GetObjectDetectionDefectDisplayControl(activeIndex);
+                string originalKey = "VisionAutoOriginal:" + parameter.Id;
+                if (!display.HasImage || objectDetectionDefectDisplayParameterIds[activeIndex] != originalKey ||
+                    objectDetectionDefectDisplayImageGenerations[activeIndex] != imageSourceGeneration)
+                {
+                    using (var source = leftOriginalDisplayControl.RetainOriginalPixels())
+                        display.ExchangePreparedImageSource(source);
+                    objectDetectionDefectDisplayParameterIds[activeIndex] = originalKey;
+                    objectDetectionDefectDisplayImageGenerations[activeIndex] = imageSourceGeneration;
+                    display.FinishPreparedImageSourceChange();
+                }
+                ShowObjectDetectionDefectDisplayPlaceholder(null);
+                return;
             }
 
             ClearObjectDetectionDefectDisplayImage();

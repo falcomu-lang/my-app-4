@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -155,7 +155,7 @@ namespace IntegratedImageProcessingApp.Forms
                 ? "影像處理運算中...使用 OpenCV " + method
                 : "影像處理運算中...";
 
-            Task.Run(
+            _ = RunInspectionWorker(
                 delegate
                 {
                     bool[,] mask = null;
@@ -176,7 +176,7 @@ namespace IntegratedImageProcessingApp.Forms
                                     return;
                                 }
 
-                                BeginInvoke(
+                                BeginInspectionWorkerCallback(
                                     new Action(
                                         delegate
                                         {
@@ -189,7 +189,7 @@ namespace IntegratedImageProcessingApp.Forms
                                         return;
                                     }
 
-                                    BeginInvoke(
+                                    BeginInspectionWorkerCallback(
                                         new Action(
                                             delegate
                                             {
@@ -273,7 +273,7 @@ namespace IntegratedImageProcessingApp.Forms
                             },
                             delegate(bool[,] partialMask, int progress, int totalChunks, bool publishPartialMask)
                             {
-                                BeginInvoke(
+                                BeginInspectionWorkerCallback(
                                     new Action(
                                         delegate
                                         {
@@ -308,7 +308,7 @@ namespace IntegratedImageProcessingApp.Forms
                             return;
                         }
 
-                        BeginInvoke(
+                        BeginInspectionWorkerCallback(
                             new Action(
                                 delegate
                                 {
@@ -327,7 +327,7 @@ namespace IntegratedImageProcessingApp.Forms
                     catch (Exception ex)
                     {
                         Debug.WriteLine(ex);
-                        BeginInvoke(
+                        BeginInspectionWorkerCallback(
                             new Action(
                                 delegate
                                 {
@@ -349,7 +349,7 @@ namespace IntegratedImageProcessingApp.Forms
 
         private void PublishCompletedLargeProcessedMask(bool[,] mask, Rectangle roi, string maskKey, int generation)
         {
-            BeginInvoke(
+            BeginInspectionWorkerCallback(
                 new Action(
                     delegate
                     {
@@ -723,6 +723,7 @@ namespace IntegratedImageProcessingApp.Forms
             int targetHeight,
             string cacheKey)
         {
+            int overlayGeneration = Volatile.Read(ref largeProcessedOverlayGeneration);
             if (pendingLargeProcessedViewportOverlays.Contains(cacheKey) ||
                 pendingLargeProcessedViewportOverlays.Count >= MaxPendingLargeProcessedViewportOverlays)
             {
@@ -734,7 +735,7 @@ namespace IntegratedImageProcessingApp.Forms
             Cv.Mat visibleMask = new Cv.Mat(mask, new Cv.Rect(maskX, maskY, visibleRoi.Width, visibleRoi.Height));
             pendingLargeProcessedViewportOverlays.Add(cacheKey);
             statusLabel.Text = "正在更新處理後顯示...";
-            Task.Factory.StartNew(
+            _ = RunLongRunningInspectionWorker(
                 delegate
                 {
                     Bitmap overlay = null;
@@ -745,14 +746,12 @@ namespace IntegratedImageProcessingApp.Forms
                             overlay = CreateLargeProcessedBinaryViewportOverlay(visibleMask, targetWidth, targetHeight);
                         }
 
-                        BeginInvoke(
-                            new Action(
-                                delegate
+                        QueueOwnedLargeProcessedOverlay(ref overlay, overlayGeneration,
+                            new Action<InspectionBitmapTransfer>(
+                                delegate(InspectionBitmapTransfer owned)
                                 {
                                     pendingLargeProcessedViewportOverlays.Remove(cacheKey);
-                                    TrimLargeProcessedOverlayCache();
-                                    largeProcessedOverlayCache[cacheKey] = overlay;
-                                    overlay = null;
+                                    StoreOwnedLargeProcessedOverlay(cacheKey, owned);
                                     statusLabel.Text = "影像處理結果已顯示";
                                     CompleteParameterApplyStatus();
                                     leftProcessedDisplayControl.ScheduleImageViewRefresh();
@@ -764,7 +763,7 @@ namespace IntegratedImageProcessingApp.Forms
                         Debug.WriteLine(ex);
                         try
                         {
-                            BeginInvoke(
+                            BeginCurrentLargeProcessedOverlayCallback(overlayGeneration,
                                 new Action(
                                     delegate
                                     {
@@ -882,6 +881,7 @@ namespace IntegratedImageProcessingApp.Forms
         private void QueueLargeProcessedOverlayTileFromMask(
             bool[,] mask, Rectangle roi, Rectangle tileRect, string cacheKey)
         {
+            int overlayGeneration = Volatile.Read(ref largeProcessedOverlayGeneration);
             if (pendingLargeProcessedOverlayTiles.Contains(cacheKey) ||
                 pendingLargeProcessedOverlayTiles.Count >= MaxPendingCachedMaskOverlayTiles)
             {
@@ -889,21 +889,19 @@ namespace IntegratedImageProcessingApp.Forms
             }
 
             pendingLargeProcessedOverlayTiles.Add(cacheKey);
-            Task.Run(
+            _ = RunInspectionWorker(
                 delegate
                 {
                     Bitmap overlay = null;
                     try
                     {
                         overlay = CreateRedOverlayTileFromMask(mask, roi, tileRect);
-                        BeginInvoke(
-                            new Action(
-                                delegate
+                        QueueOwnedLargeProcessedOverlay(ref overlay, overlayGeneration,
+                            new Action<InspectionBitmapTransfer>(
+                                delegate(InspectionBitmapTransfer owned)
                                 {
                                     pendingLargeProcessedOverlayTiles.Remove(cacheKey);
-                                    TrimLargeProcessedOverlayCache();
-                                    largeProcessedOverlayCache[cacheKey] = overlay;
-                                    overlay = null;
+                                    StoreOwnedLargeProcessedOverlay(cacheKey, owned);
                                     leftProcessedDisplayControl.ScheduleImageViewRefresh();
                                     rightProcessedDisplayControl.ScheduleImageViewRefresh();
                                 }));
@@ -913,7 +911,7 @@ namespace IntegratedImageProcessingApp.Forms
                         Debug.WriteLine(ex);
                         try
                         {
-                            BeginInvoke(new Action(delegate { pendingLargeProcessedOverlayTiles.Remove(cacheKey); }));
+                            BeginCurrentLargeProcessedOverlayCallback(overlayGeneration, new Action(delegate { pendingLargeProcessedOverlayTiles.Remove(cacheKey); }));
                         }
                         catch (ObjectDisposedException)
                         {
@@ -967,7 +965,7 @@ namespace IntegratedImageProcessingApp.Forms
             int generation,
             long processingElapsedMilliseconds)
         {
-            BeginInvoke(
+            BeginInspectionWorkerCallback(
                 new Action(
                     delegate
                     {
@@ -1031,6 +1029,7 @@ namespace IntegratedImageProcessingApp.Forms
 
         private void QueueLargeProcessedBinaryOverview(Cv.Mat mask, Rectangle roi, string maskKey, int generation)
         {
+            int overlayGeneration = Volatile.Read(ref largeProcessedOverlayGeneration);
             string cacheKey = "overview|" + maskKey;
             if (largeProcessedOverlayCache.ContainsKey(cacheKey) ||
                 pendingLargeProcessedOverviewOverlays.Contains(cacheKey))
@@ -1043,11 +1042,10 @@ namespace IntegratedImageProcessingApp.Forms
             // OpenCvSharp version and throws "empty ranges".
             Cv.Mat overviewMask = new Cv.Mat(mask, new Cv.Rect(0, 0, mask.Width, mask.Height));
             pendingLargeProcessedOverviewOverlays.Add(cacheKey);
-            Task.Factory.StartNew(
+            _ = RunLongRunningInspectionWorker(
                 delegate
                 {
                     Bitmap overview = null;
-                    Bitmap overviewForUi = null;
                     try
                     {
                         using (overviewMask)
@@ -1058,49 +1056,26 @@ namespace IntegratedImageProcessingApp.Forms
                                 Math.Max(1, (int)Math.Round(overviewMask.Width * scale)),
                                 Math.Max(1, (int)Math.Round(overviewMask.Height * scale)));
                         }
-                        overviewForUi = overview;
-                        overview = null;
-
-                        BeginInvoke(
-                            new Action(
-                                delegate
+                        QueueOwnedLargeProcessedOverlay(ref overview, overlayGeneration,
+                            new Action<InspectionBitmapTransfer>(
+                                delegate(InspectionBitmapTransfer owned)
                                 {
-                                    Bitmap callbackOverview = overviewForUi;
-                                    overviewForUi = null;
-                                    try
+                                    pendingLargeProcessedOverviewOverlays.Remove(cacheKey);
+                                    if (!largeImageMaskCache.IsBinaryMaskCurrent(maskKey, generation))
                                     {
-                                        pendingLargeProcessedOverviewOverlays.Remove(cacheKey);
-                                        if (!largeImageMaskCache.IsBinaryMaskCurrent(maskKey, generation))
-                                        {
-                                            return;
-                                        }
-
-                                        TrimLargeProcessedOverlayCache();
-                                        largeProcessedOverlayCache[cacheKey] = callbackOverview;
-                                        callbackOverview = null;
-                                        leftProcessedDisplayControl.InvalidateImageView();
-                                        rightProcessedDisplayControl.InvalidateImageView();
+                                        return;
                                     }
-                                    finally
-                                    {
-                                        if (callbackOverview != null)
-                                        {
-                                            callbackOverview.Dispose();
-                                        }
-                                    }
+                                    StoreOwnedLargeProcessedOverlay(cacheKey, owned);
+                                    leftProcessedDisplayControl.InvalidateImageView();
+                                    rightProcessedDisplayControl.InvalidateImageView();
                                 }));
                     }
                     catch (Exception ex)
                     {
                         Debug.WriteLine(ex);
-                        if (overviewForUi != null)
-                        {
-                            overviewForUi.Dispose();
-                            overviewForUi = null;
-                        }
                         try
                         {
-                            BeginInvoke(new Action(delegate { pendingLargeProcessedOverviewOverlays.Remove(cacheKey); }));
+                            BeginCurrentLargeProcessedOverlayCallback(overlayGeneration, new Action(delegate { pendingLargeProcessedOverviewOverlays.Remove(cacheKey); }));
                         }
                         catch (ObjectDisposedException)
                         {
@@ -1156,6 +1131,7 @@ namespace IntegratedImageProcessingApp.Forms
 
         private void QueueLargeProcessedOverlayTile(LargeImageSource source, Rectangle tileRect, ImageProcessingStepSettings step, string cacheKey)
         {
+            int overlayGeneration = Volatile.Read(ref largeProcessedOverlayGeneration);
             if (pendingLargeProcessedOverlayTiles.Contains(cacheKey))
             {
                 return;
@@ -1172,7 +1148,7 @@ namespace IntegratedImageProcessingApp.Forms
             LargeImageSource sharedSource = source.AddReference();
             ReportBackgroundStatus("影像處理運算中...等待 " + pendingLargeProcessedOverlayTiles.Count.ToString(CultureInfo.InvariantCulture) + " 個區塊");
 
-            Task.Run(
+            _ = RunInspectionWorker(
                 delegate
                 {
                     Bitmap overlay = null;
@@ -1193,7 +1169,7 @@ namespace IntegratedImageProcessingApp.Forms
                                 {
                                     try
                                     {
-                                        BeginInvoke(
+                                        BeginCurrentLargeProcessedOverlayCallback(overlayGeneration,
                                             new Action(
                                                 delegate
                                                 {
@@ -1208,7 +1184,7 @@ namespace IntegratedImageProcessingApp.Forms
                                     {
                                     }
                                 });
-                            BeginInvoke(
+                            BeginCurrentLargeProcessedOverlayCallback(overlayGeneration,
                                 new Action(
                                     delegate
                                     {
@@ -1228,7 +1204,7 @@ namespace IntegratedImageProcessingApp.Forms
                                 {
                                     try
                                     {
-                                        BeginInvoke(
+                                        BeginCurrentLargeProcessedOverlayCallback(overlayGeneration,
                                             new Action(
                                                 delegate
                                                 {
@@ -1258,14 +1234,12 @@ namespace IntegratedImageProcessingApp.Forms
                             overlay = CreateRedOverlayTile(mask);
                         }
 
-                        BeginInvoke(
-                            new Action(
-                                delegate
+                        QueueOwnedLargeProcessedOverlay(ref overlay, overlayGeneration,
+                            new Action<InspectionBitmapTransfer>(
+                                delegate(InspectionBitmapTransfer owned)
                                 {
                                     pendingLargeProcessedOverlayTiles.Remove(cacheKey);
-                                    TrimLargeProcessedOverlayCache();
-                                    largeProcessedOverlayCache[cacheKey] = overlay;
-                                    overlay = null;
+                                    StoreOwnedLargeProcessedOverlay(cacheKey, owned);
                                     ReportBackgroundStatus(pendingLargeProcessedOverlayTiles.Count > 0
                                         ? "影像處理運算中...等待 " + pendingLargeProcessedOverlayTiles.Count.ToString(CultureInfo.InvariantCulture) + " 個區塊"
                                         : "影像處理完成，已顯示 " + largeProcessedOverlayCache.Count.ToString(CultureInfo.InvariantCulture) + " 個區塊");
@@ -1280,7 +1254,7 @@ namespace IntegratedImageProcessingApp.Forms
                     catch (Exception ex)
                     {
                         Debug.WriteLine(ex);
-                        BeginInvoke(
+                        BeginCurrentLargeProcessedOverlayCallback(overlayGeneration,
                             new Action(
                                 delegate
                                 {
@@ -1305,6 +1279,7 @@ namespace IntegratedImageProcessingApp.Forms
         private void QueueLargeProcessedOverlayTileFromBinaryMask(
             Cv.Mat mask, Rectangle roi, Rectangle tileRect, string cacheKey)
         {
+            int overlayGeneration = Volatile.Read(ref largeProcessedOverlayGeneration);
             if (pendingLargeProcessedOverlayTiles.Contains(cacheKey) ||
                 pendingLargeProcessedOverlayTiles.Count >= MaxPendingCachedMaskOverlayTiles)
             {
@@ -1320,7 +1295,7 @@ namespace IntegratedImageProcessingApp.Forms
             }
 
             pendingLargeProcessedOverlayTiles.Add(cacheKey);
-            Task.Run(
+            _ = RunInspectionWorker(
                 delegate
                 {
                     Bitmap overlay = null;
@@ -1332,14 +1307,12 @@ namespace IntegratedImageProcessingApp.Forms
                                 new Rectangle(0, 0, tileRect.Width, tileRect.Height));
                         }
 
-                        BeginInvoke(
-                            new Action(
-                                delegate
+                        QueueOwnedLargeProcessedOverlay(ref overlay, overlayGeneration,
+                            new Action<InspectionBitmapTransfer>(
+                                delegate(InspectionBitmapTransfer owned)
                                 {
                                     pendingLargeProcessedOverlayTiles.Remove(cacheKey);
-                                    TrimLargeProcessedOverlayCache();
-                                    largeProcessedOverlayCache[cacheKey] = overlay;
-                                    overlay = null;
+                                    StoreOwnedLargeProcessedOverlay(cacheKey, owned);
                                     leftProcessedDisplayControl.ScheduleImageViewRefresh();
                                     rightProcessedDisplayControl.ScheduleImageViewRefresh();
                                 }));
@@ -1349,7 +1322,7 @@ namespace IntegratedImageProcessingApp.Forms
                         Debug.WriteLine(ex);
                         try
                         {
-                            BeginInvoke(new Action(delegate { pendingLargeProcessedOverlayTiles.Remove(cacheKey); }));
+                            BeginCurrentLargeProcessedOverlayCallback(overlayGeneration, new Action(delegate { pendingLargeProcessedOverlayTiles.Remove(cacheKey); }));
                         }
                         catch (ObjectDisposedException)
                         {

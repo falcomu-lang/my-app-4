@@ -609,7 +609,7 @@ namespace IntegratedImageProcessingApp.Forms
             }
 
             LargeImageSource sourceReference = originalSource.AddReference();
-            Task.Run(delegate
+            _ = RunInspectionWorker(delegate
             {
                 Cv.Mat combined = null;
                 try
@@ -651,7 +651,7 @@ namespace IntegratedImageProcessingApp.Forms
 
                     Cv.Mat completed = combined;
                     combined = null;
-                    BeginInvoke(new Action(delegate
+                    BeginInspectionWorkerCallback(new Action(delegate
                     {
                         if (!largeImageMaskCache.TryPublishBinaryMask(maskKey, generation, completed))
                         {
@@ -689,7 +689,7 @@ namespace IntegratedImageProcessingApp.Forms
                         combined.Dispose();
                     }
 
-                    BeginInvoke(new Action(delegate
+                    BeginInspectionWorkerCallback(new Action(delegate
                     {
                         largeImageMaskCache.FailBuild(maskKey, generation);
 

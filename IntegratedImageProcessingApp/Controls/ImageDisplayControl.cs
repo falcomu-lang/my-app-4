@@ -42,7 +42,7 @@ namespace IntegratedImageProcessingApp.Controls
         private readonly object _imageLock = new object();
         private readonly System.Windows.Forms.Timer _tileRefreshTimer;
         private readonly System.Windows.Forms.Timer _viewportPrefetchTimer;
-        private Bitmap _sourceBitmap;
+        private SharedDisplayBitmap _sourceBitmap;
         private LargeImageSource _largeImageSource;
         private int _imageVersion;
         private float _zoom = 1f;
@@ -229,7 +229,7 @@ namespace IntegratedImageProcessingApp.Controls
             {
                 if (_sourceBitmap != null)
                 {
-                    return new Bitmap(_sourceBitmap);
+                    return _sourceBitmap.Copy();
                 }
 
                 if (_largeImageSource != null)
@@ -711,7 +711,7 @@ namespace IntegratedImageProcessingApp.Controls
             lock (_imageLock)
             {
                 DisposeCurrentImage();
-                _sourceBitmap = displayBitmap;
+                _sourceBitmap = new SharedDisplayBitmap(displayBitmap);
             }
 
             if (!SuppressViewUpdates)
@@ -747,7 +747,7 @@ namespace IntegratedImageProcessingApp.Controls
                         _largeImageSource.Width == bitmap.Width &&
                         _largeImageSource.Height == bitmap.Height));
                 DisposeCurrentImage();
-                _sourceBitmap = bitmap;
+                _sourceBitmap = new SharedDisplayBitmap(bitmap);
             }
 
             if (!canPreserveView && !SuppressViewUpdates)
@@ -799,7 +799,7 @@ namespace IntegratedImageProcessingApp.Controls
             e.Graphics.PixelOffsetMode = PixelOffsetMode.Half;
             e.Graphics.SmoothingMode = SmoothingMode.HighSpeed;
 
-            Bitmap bitmap;
+            SharedDisplayBitmap bitmap;
             LargeImageSource largeImageSource;
             float zoom;
             PointF offset;
@@ -813,6 +813,8 @@ namespace IntegratedImageProcessingApp.Controls
                 offset = _imageOffset;
                 roiOverlay = _roiOverlay;
                 roiOverlays = _roiOverlays;
+                if (bitmap != null && zoom > 0f)
+                    bitmap.Draw(e.Graphics, offset, zoom);
             }
 
             if ((bitmap == null && largeImageSource == null) || zoom <= 0f)
@@ -820,11 +822,7 @@ namespace IntegratedImageProcessingApp.Controls
                 return;
             }
 
-            if (bitmap != null)
-            {
-                e.Graphics.DrawImage(bitmap, offset.X, offset.Y, bitmap.Width * zoom, bitmap.Height * zoom);
-            }
-            else
+            if (bitmap == null)
             {
                 Rectangle visibleSourceRect;
                 DrawLargeImage(e.Graphics, largeImageSource, zoom, offset, out visibleSourceRect);
@@ -2271,7 +2269,7 @@ namespace IntegratedImageProcessingApp.Controls
         {
             if (_sourceBitmap != null)
             {
-                _sourceBitmap.Dispose();
+                _sourceBitmap.ReleaseReference();
                 _sourceBitmap = null;
             }
 

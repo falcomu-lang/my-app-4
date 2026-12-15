@@ -1385,6 +1385,7 @@ namespace IntegratedImageProcessingApp.Forms
 
         private void InvalidateObjectDetectionMeasurementMaskCache()
         {
+            if (DeferInspectionSettingsInvalidation("measurement-mask", () => InvalidateObjectDetectionMeasurementMaskCache())) return;
             lock (objectDetectionMeasurementMaskLock)
             {
                 if (objectDetectionMeasurementMaskCache != null)

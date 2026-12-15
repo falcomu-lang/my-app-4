@@ -37,6 +37,7 @@
   </PropertyGroup>
   <PropertyGroup>
     <LsiNativeDirectory Condition=" '$(LsiNativeDirectory)' == '' ">$(MSBuildProjectDirectory)\..\..\..\攝影機影像擷取\LSI8181\LSI8181\bin\x64\Release</LsiNativeDirectory>
+    <VisionAutoSdkDirectory Condition="'$(VisionAutoSdkDirectory)' == ''">$(MSBuildProjectDirectory)\..\VisionAuto_廠外開發包_v0.8.20.0\SDK_模擬版</VisionAutoSdkDirectory>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\CameraCaptureModule\CameraCaptureModule.csproj">
@@ -46,6 +47,10 @@
   </ItemGroup>
   <ItemGroup>
     <Reference Include="System" />
+    <Reference Include="VisionAuto.Sdk">
+      <HintPath>$(VisionAutoSdkDirectory)\VisionAuto.Sdk.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
     <Reference Include="System.Core" />
     <Reference Include="System.Drawing" />
     <Reference Include="PresentationCore" />
@@ -84,12 +89,18 @@
     <Compile Include="Controls\ImageDisplayControl.cs">
       <SubType>UserControl</SubType>
     </Compile>
+    <Compile Include="Controls\ImageDisplayControl.SourceExchange.cs">
+      <DependentUpon>ImageDisplayControl.cs</DependentUpon>
+      <SubType>UserControl</SubType>
+    </Compile>
     <Compile Include="Controls\ImageDisplayControl.Designer.cs">
       <DependentUpon>ImageDisplayControl.cs</DependentUpon>
     </Compile>
     <Compile Include="Controls\LargeImageSource.cs" />
     <Compile Include="Program.cs" />
     <Compile Include="Services\SystemParameterIniService.cs" />
+    <Compile Include="Services\VisionAutoSession.cs" />
+    <Compile Include="Forms\MainForm.VisionAuto.cs"><SubType>Form</SubType></Compile>
     <Compile Include="Services\AtomicFileWriter.cs" />
     <Compile Include="Services\InspectionHistoryStore.cs" />
     <Compile Include="Services\CameraDeviceSettingsIniService.cs" />
@@ -98,6 +109,26 @@
     <Compile Include="Services\InspectionTcpResultStore.cs" />
     <Compile Include="Services\InspectionTcpCommandSecurity.cs" />
     <Compile Include="Services\InspectionParallelism.cs" />
+    <Compile Include="Services\InspectionPersistenceQueue.cs" />
+    <Compile Include="Services\InspectionImageFile.cs" />
+    <Compile Include="Forms\MainForm.ExecutionSnapshot.cs">
+      <SubType>Form</SubType>
+    </Compile>
+    <Compile Include="Forms\MainForm.InspectionLifetime.cs">
+      <SubType>Form</SubType>
+    </Compile>
+    <Compile Include="Forms\MainForm.BitmapTransfer.cs">
+      <SubType>Form</SubType>
+    </Compile>
+    <Compile Include="Forms\MainForm.ImageLoading.cs">
+      <SubType>Form</SubType>
+    </Compile>
+    <Compile Include="Forms\MainForm.Persistence.cs">
+      <SubType>Form</SubType>
+    </Compile>
+    <Compile Include="Forms\MainForm.TcpDelivery.cs">
+      <SubType>Form</SubType>
+    </Compile>
     <Compile Include="Services\SystemParameterSettings.cs" />
     <Compile Include="Services\DetectionRecipeCatalogService.cs" />
     <Compile Include="Services\OpenCvThresholdService.cs" />
@@ -306,25 +337,22 @@
   </ItemGroup>
   <Import Project="..\packages\OpenCvSharp4.runtime.win.4.10.0.20240616\build\net48\OpenCvSharp4.runtime.win.props" Condition="Exists('..\packages\OpenCvSharp4.runtime.win.4.10.0.20240616\build\net48\OpenCvSharp4.runtime.win.props')" />
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
+  <Target Name="DeployVisionAutoSdk" AfterTargets="Build">
+    <ItemGroup>
+      <VisionAutoFiles Include="$(VisionAutoSdkDirectory)\**\*" Exclude="$(VisionAutoSdkDirectory)\VisionAutoBridge.exe;$(VisionAutoSdkDirectory)\VisionAutoBridge.exe.config" />
+    </ItemGroup>
+    <Delete Files="$(TargetDir)VisionAuto\VisionAutoBridge.exe;$(TargetDir)VisionAuto\VisionAutoBridge.exe.config" />
+    <Copy SourceFiles="@(VisionAutoFiles)" DestinationFiles="@(VisionAutoFiles->'$(TargetDir)VisionAuto\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
+  </Target>
   <Target Name="SeedDeviceSettingsInOutputIfMissing" AfterTargets="Build">
     <MakeDir Directories="$(TargetDir)config" Condition="!Exists('$(TargetDir)config\device-settings.ini')" />
-    <Copy SourceFiles="$(MSBuildProjectDirectory)\config\device-settings.ini"
-          DestinationFiles="$(TargetDir)config\device-settings.ini"
-          SkipUnchangedFiles="true"
-          Condition="!Exists('$(TargetDir)config\device-settings.ini')" />
+    <Copy SourceFiles="$(MSBuildProjectDirectory)\config\device-settings.ini" DestinationFiles="$(TargetDir)config\device-settings.ini" SkipUnchangedFiles="true" Condition="!Exists('$(TargetDir)config\device-settings.ini')" />
   </Target>
   <Target Name="SeedConnectionControllerSettingsInOutputIfMissing" AfterTargets="Build">
-    <MakeDir Directories="$(TargetDir)config"
-             Condition="!Exists('$(TargetDir)config\connection-controller-settings.xml')" />
-    <Copy SourceFiles="$(MSBuildProjectDirectory)\config\connection-controller-settings.xml"
-          DestinationFiles="$(TargetDir)config\connection-controller-settings.xml"
-          SkipUnchangedFiles="true"
-          Condition="!Exists('$(TargetDir)config\connection-controller-settings.xml')" />
+    <MakeDir Directories="$(TargetDir)config" Condition="!Exists('$(TargetDir)config\connection-controller-settings.xml')" />
+    <Copy SourceFiles="$(MSBuildProjectDirectory)\config\connection-controller-settings.xml" DestinationFiles="$(TargetDir)config\connection-controller-settings.xml" SkipUnchangedFiles="true" Condition="!Exists('$(TargetDir)config\connection-controller-settings.xml')" />
   </Target>
   <Target Name="SeedSystemParametersInOutputIfMissing" AfterTargets="Build">
-    <Copy SourceFiles="$(MSBuildProjectDirectory)\..\SystemParameters.ini"
-          DestinationFiles="$(TargetDir)SystemParameters.ini"
-          SkipUnchangedFiles="true"
-          Condition="!Exists('$(TargetDir)SystemParameters.ini')" />
+    <Copy SourceFiles="$(MSBuildProjectDirectory)\..\SystemParameters.ini" DestinationFiles="$(TargetDir)SystemParameters.ini" SkipUnchangedFiles="true" Condition="!Exists('$(TargetDir)SystemParameters.ini')" />
   </Target>
 </Project>

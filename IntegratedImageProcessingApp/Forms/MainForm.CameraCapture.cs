@@ -27,10 +27,17 @@ namespace IntegratedImageProcessingApp.Forms
             object sender,
             CameraImageAcquiredEventArgs e)
         {
-            if (e == null || IsDisposed || !IsHandleCreated)
+            if (e == null || isInspectionShutdownRequested || IsDisposed || !IsHandleCreated)
             {
                 return;
             }
+
+            if (isDetectionRecipeTransitionInProgress)
+            {
+                Interlocked.Increment(ref cameraInspectionFramesDropped);
+                return;
+            }
+            int frameRecipeGeneration = Interlocked.CompareExchange(ref detectionRecipeGeneration, 0, 0);
 
             if (Interlocked.CompareExchange(ref cameraInspectionFrameInFlight, 1, 0) != 0)
             {
@@ -48,10 +55,16 @@ namespace IntegratedImageProcessingApp.Forms
             long sequenceNumber = e.SequenceNumber;
             try
             {
-                BeginInvoke(new Action(async delegate
+                BeginInspectionWorkerAsyncCallback(async delegate
                 {
+                    if (frameRecipeGeneration != Interlocked.CompareExchange(ref detectionRecipeGeneration, 0, 0))
+                    {
+                        Interlocked.Increment(ref cameraInspectionFramesDropped);
+                        Interlocked.Exchange(ref cameraInspectionFrameInFlight, 0);
+                        return;
+                    }
                     await ProcessCameraAcquiredImageAsync(frame, sequenceNumber);
-                }));
+                });
             }
             catch (ObjectDisposedException)
             {
@@ -64,6 +77,11 @@ namespace IntegratedImageProcessingApp.Forms
         }
 
         private async Task ProcessCameraAcquiredImageAsync(CameraGrayscaleFrame frame, long sequenceNumber)
+        {
+            await RunTrackedInspectionOperationAsync(() => ProcessCameraAcquiredImageCoreAsync(frame, sequenceNumber));
+        }
+
+        private async Task ProcessCameraAcquiredImageCoreAsync(CameraGrayscaleFrame frame, long sequenceNumber)
         {
             string imageIdentity = null;
             string imageSavePath = null;
@@ -85,6 +103,7 @@ namespace IntegratedImageProcessingApp.Forms
                     overviewIndex >= 0 && functionListBox.SelectedIndex == overviewIndex;
                 int resultReviewIndex = functionListBox.Items.IndexOf(ObjectDetectionResultReviewMenuText);
                 if (!returnToInspectionOverview && !isRemoteControllerInspectionActive &&
+                    !isInspectionOverviewInspectionModeActive &&
                     resultReviewIndex >= 0 &&
                     functionListBox.SelectedIndex != resultReviewIndex)
                 {
@@ -148,7 +167,6 @@ namespace IntegratedImageProcessingApp.Forms
                     imageSavePath = CreateCameraInspectionImagePath(sequenceNumber);
                     latestCameraInspectionFramePath = imageSavePath;
                     latestCameraInspectionFrameIdentity = imageIdentity;
-                    Interlocked.Exchange(ref latestCameraInspectionSequenceForTcp, sequenceNumber);
                     StartCameraInspectionImageSave(
                         memorySource,
                         imageSavePath,
@@ -251,7 +269,7 @@ namespace IntegratedImageProcessingApp.Forms
                     return;
                 }
 
-                await RunObjectDetectionResultReviewAsync(showPendingOverviewSnapshot);
+                await RunObjectDetectionResultReviewAsync(InspectionRunSource.Camera, showPendingOverviewSnapshot);
                 bool judgementCompleted = objectDetectionResultReviewSnapshot != null &&
                     objectDetectionResultReviewSnapshot.JudgementComplete &&
                     string.Equals(objectDetectionResultReviewSnapshot.ImagePath,
@@ -311,7 +329,7 @@ namespace IntegratedImageProcessingApp.Forms
             }
             finally
             {
-                SaveCameraInspectionHistory(imageIdentity, imageSavePath, sequenceNumber);
+                await SaveCameraInspectionHistory(imageIdentity, imageSavePath, sequenceNumber);
                 if (memorySource != null)
                 {
                     memorySource.ReleaseReference();
@@ -319,17 +337,14 @@ namespace IntegratedImageProcessingApp.Forms
 
                 int droppedCount = Interlocked.Exchange(ref cameraInspectionFramesDropped, 0);
                 ObjectDetectionResultReviewSnapshot latestSnapshot = objectDetectionResultReviewSnapshot;
-                if (latestSnapshot != null && latestSnapshot.JudgementComplete &&
-                    string.Equals(latestSnapshot.ImagePath, latestCameraInspectionFrameIdentity,
-                        StringComparison.OrdinalIgnoreCase))
+                try
                 {
-                    lastCameraInspectionCompletedUtc = DateTime.UtcNow;
+                    if (imageIdentity != null && latestSnapshot != null &&
+                        string.Equals(latestSnapshot.ImagePath, imageIdentity, StringComparison.Ordinal))
+                        PublishInspectionResultToTcp(latestSnapshot, imageIdentity, sequenceNumber);
+                    else QueueStationStatusPublish(true);
                 }
-                bool publishThisFrameResult = !string.IsNullOrWhiteSpace(imageIdentity) &&
-                    string.Equals(latestCameraInspectionFrameIdentity, imageIdentity,
-                        StringComparison.OrdinalIgnoreCase);
-                QueueStationStatusPublish(true, publishThisFrameResult);
-                Interlocked.Exchange(ref cameraInspectionFrameInFlight, 0);
+                finally { Interlocked.Exchange(ref cameraInspectionFrameInFlight, 0); }
                 if (droppedCount > 0 && !IsDisposed)
                 {
                     string completedStatus = statusLabel == null || statusLabel.IsDisposed
@@ -368,12 +383,22 @@ namespace IntegratedImageProcessingApp.Forms
 
         private bool TryGetCameraInspectionBusyReason(out string reason)
         {
+            if (isInspectionHistoryRerunActive)
+            {
+                reason = "正在檢視歷史重跑，請先離開結果確認頁";
+                return true;
+            }
+            if (isDetectionRecipeTransitionInProgress)
+            {
+                reason = "正在等待舊工作結束並切換檢測參數";
+                return true;
+            }
             if (isLoadingImage)
             {
                 reason = "圖片載入中";
                 return true;
             }
-            if (isObjectDetectionResultReviewRunning)
+            if (isObjectDetectionResultReviewRunning || IsIndependentProcessingDuringInspection())
             {
                 reason = "尺寸與缺陷判定尚未完成";
                 return true;
@@ -431,15 +456,38 @@ namespace IntegratedImageProcessingApp.Forms
             string imageIdentity,
             long sequenceNumber)
         {
-            LargeImageSource saveSource = source.AddReference();
-            Task.Run(delegate
+            var completion = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (pendingImageSaveResults.Count > 256)
+                foreach (var item in pendingImageSaveResults)
+                    if (item.Value.Task.IsCompleted)
+                    {
+                        TaskCompletionSource<string> removed;
+                        pendingImageSaveResults.TryRemove(item.Key, out removed);
+                    }
+            pendingImageSaveResults[imagePath] = completion;
+            LargeImageSource saveSource;
+            try { saveSource = source.AddReference(); }
+            catch (Exception error)
+            {
+                completion.TrySetResult("Failed: " + error.Message);
+                throw;
+            }
+            if (!inspectionImageSaveQueue.TryEnqueue(delegate
             {
                 try
                 {
-                    SaveCameraInspectionImage(saveSource, imagePath);
+                    string temporary = Path.ChangeExtension(imagePath, ".partial.tif");
+                    try
+                    {
+                        SaveCameraInspectionImage(saveSource, temporary);
+                        File.Move(temporary, imagePath);
+                    }
+                    finally { TryDeleteCameraInspectionImage(temporary); }
+                    completion.TrySetResult("Saved");
                 }
                 catch (Exception exception)
                 {
+                    completion.TrySetResult("Failed: " + exception.Message);
                     TryDeleteCameraInspectionImage(imagePath);
                     System.Diagnostics.Debug.WriteLine(
                         "Camera image save failed; live inspection continued: " + exception);
@@ -471,7 +519,12 @@ namespace IntegratedImageProcessingApp.Forms
                     saveSource.ReleaseReference();
                 }
 
-            });
+            }))
+            {
+                completion.TrySetResult("NotSaved: QueueFullOrClosing");
+                saveSource.ReleaseReference();
+                SetCameraInspectionStatus("原圖保存佇列已滿或正在關閉，本張未保存；檢測仍使用記憶體影像。影格 #" + sequenceNumber);
+            }
         }
 
         private static void SaveCameraInspectionImage(LargeImageSource source, string imagePath)
@@ -507,6 +560,12 @@ namespace IntegratedImageProcessingApp.Forms
         private bool TryGetActiveImageSize(string imageIdentity, out Size imageSize)
         {
             imageSize = Size.Empty;
+            if (activeInspectionFile != null && string.Equals(imageIdentity, activeInspectionFile.OriginalPath,
+                StringComparison.OrdinalIgnoreCase) && rightOriginalDisplayControl.HasImage)
+            {
+                imageSize = rightOriginalDisplayControl.ImageSize;
+                return true;
+            }
             if (!IsActiveCameraMemoryImageIdentity(imageIdentity))
             {
                 return false;
@@ -532,7 +591,8 @@ namespace IntegratedImageProcessingApp.Forms
         private bool HasActiveImageSource(string imageIdentity)
         {
             return !string.IsNullOrWhiteSpace(imageIdentity) &&
-                (File.Exists(imageIdentity) || IsActiveCameraMemoryImageIdentity(imageIdentity));
+                ((activeInspectionFile != null && string.Equals(imageIdentity, activeInspectionFile.OriginalPath,
+                    StringComparison.OrdinalIgnoreCase)) || File.Exists(imageIdentity) || IsActiveCameraMemoryImageIdentity(imageIdentity));
         }
 
         private static bool IsOwnedCameraInspectionImagePath(string path)

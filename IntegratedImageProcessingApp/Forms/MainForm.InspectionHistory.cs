@@ -28,15 +28,29 @@ namespace IntegratedImageProcessingApp.Forms
         private ContextMenuStrip inspectionHistoryContextMenu;
         private ToolStripMenuItem inspectionHistoryRerunMenuItem;
         private Label[] inspectionHistorySummaryValueLabels;
-        private InspectionHistoryStore inspectionHistoryStore;
+        private readonly InspectionHistoryStore inspectionHistoryStore = new InspectionHistoryStore(AppDomain.CurrentDomain.BaseDirectory);
         private string inspectionHistorySelectedBatchId;
+        private bool inspectionHistoryUpdatingRows;
+        private bool inspectionHistoryDetailFailed;
+        private int inspectionHistorySelectionVersion;
+        private readonly System.Threading.SemaphoreSlim inspectionHistoryDetailReader = new System.Threading.SemaphoreSlim(1);
+        private Task<InspectionHistoryBatchRecord> inspectionHistorySelectedRecord;
+        private bool inspectionHistoryStartingRerun;
+        private DateTime? inspectionHistoryDisplayedDate;
+        private string inspectionHistoryDisplayedRecipe;
+        private string inspectionHistoryDisplayedStatus;
+        private readonly HashSet<string> inspectionHistoryDayBatchIds = new HashSet<string>(StringComparer.Ordinal);
+        private readonly long[] inspectionHistoryTotals = new long[5];
+        private List<InspectionHistoryBatchRecord> inspectionHistoryQueryArrivals;
         private SystemParameterSettings inspectionHistoryPreviousSystemParameters;
         private InspectionHistoryExecutionSnapshot inspectionHistoryCalibrationOverride;
         private InspectionHistoryExecutionSnapshot inspectionHistoryPreviousCalibrationOverride;
         private string inspectionHistoryPreviousActiveParameterId;
         private string inspectionHistoryPreviousReviewParameterId;
         private Size inspectionHistoryPreviousReferenceImageSize;
-        private bool isInspectionHistoryRerunActive;
+        private PreparedOriginalImage inspectionHistoryPreviousImage;
+        private InspectionTcpMessage inspectionHistoryPreviousTcpResult;
+        private volatile bool isInspectionHistoryRerunActive;
         private bool inspectionHistoryNeedsReviewRefresh;
         private bool isInspectionHistoryActive;
         private SizeType[] inspectionHistoryPreviousColumnTypes;
@@ -44,10 +58,7 @@ namespace IntegratedImageProcessingApp.Forms
 
         private void ShowInspectionHistoryPanel()
         {
-            if (inspectionHistoryStore == null)
-            {
-                inspectionHistoryStore = new InspectionHistoryStore(AppDomain.CurrentDomain.BaseDirectory);
-            }
+            EnsureHistoryRecoveryQueued(inspectionHistoryStore);
             if (inspectionHistoryPanel == null || inspectionHistoryPanel.IsDisposed)
             {
                 inspectionHistoryPanel = CreateInspectionHistoryPanel();
@@ -93,6 +104,8 @@ namespace IntegratedImageProcessingApp.Forms
             }
 
             isInspectionHistoryActive = false;
+            ResetInspectionHistoryDetails();
+            inspectionHistoryQueryArrivals = null;
             if (inspectionHistoryPanel != null)
             {
                 inspectionHistoryPanel.Visible = false;
@@ -462,7 +475,11 @@ namespace IntegratedImageProcessingApp.Forms
             inspectionHistoryRecordsGrid.Columns.Add(CreateHistoryTextColumn("尺寸判定", "Size", 20F));
             inspectionHistoryRecordsGrid.Columns.Add(CreateHistoryTextColumn("缺陷判定", "Defect", 20F));
             inspectionHistoryRecordsGrid.Columns.Add(CreateHistoryTextColumn("綜合判定", "Overall", 21F));
-            inspectionHistoryRecordsGrid.CellClick += InspectionHistoryRecordsGrid_CellClick;
+            inspectionHistoryRecordsGrid.CurrentCellChanged += delegate { SyncInspectionHistorySelection(); };
+            inspectionHistoryRecordsGrid.CellClick += delegate(object sender, DataGridViewCellEventArgs e)
+            {
+                if (e.RowIndex >= 0) SyncInspectionHistorySelection(true);
+            };
             inspectionHistoryRecordsGrid.CellMouseDown += InspectionHistoryRecordsGrid_CellMouseDown;
             host.Controls.Add(inspectionHistoryRecordsGrid);
             inspectionHistoryRecordsEmptyLabel = CreateInspectionHistoryEmptyLabel(
@@ -606,20 +623,23 @@ namespace IntegratedImageProcessingApp.Forms
             return tabs;
         }
 
-        private void UpdateInspectionHistorySummary(IList<InspectionHistoryBatchRecord> records)
+        private void CountInspectionHistoryBatch(InspectionHistoryBatchRecord record)
+        {
+            inspectionHistoryTotals[0]++;
+            inspectionHistoryTotals[1] += record.ObjectCount;
+            inspectionHistoryTotals[2] += (long)record.SizeACount + record.SizeBCount;
+            inspectionHistoryTotals[3] += record.DefectACount;
+            inspectionHistoryTotals[4] += (long)record.CombinedACount + record.CombinedBCount;
+        }
+
+        private void UpdateInspectionHistorySummary()
         {
             if (inspectionHistorySummaryValueLabels == null) return;
-            int batchCount = records == null ? 0 : records.Count;
-            int pieceCount = records == null ? 0 : records.Sum(item => item.ObjectCount);
-            int sizePass = records == null ? 0 : records.Sum(item => item.SizeACount + item.SizeBCount);
-            int defectPass = records == null ? 0 : records.Sum(item => item.DefectACount);
-            int combinedPass = records == null ? 0 : records.Sum(item => item.CombinedACount + item.CombinedBCount);
-            int[] values = { batchCount, pieceCount, sizePass, defectPass, combinedPass };
-            for (int index = 0; index < values.Length; index++)
+            for (int index = 0; index < inspectionHistoryTotals.Length; index++)
             {
                 if (inspectionHistorySummaryValueLabels[index] != null)
                 {
-                    inspectionHistorySummaryValueLabels[index].Text = values[index].ToString("N0", CultureInfo.CurrentCulture) +
+                    inspectionHistorySummaryValueLabels[index].Text = inspectionHistoryTotals[index].ToString("N0", CultureInfo.CurrentCulture) +
                         (index == 0 ? " 筆" : " 片");
                 }
             }
@@ -634,6 +654,9 @@ namespace IntegratedImageProcessingApp.Forms
 
         private void ResetInspectionHistoryDetails()
         {
+            inspectionHistorySelectionVersion++;
+            inspectionHistorySelectedRecord = null;
+            inspectionHistoryDetailFailed = false;
             inspectionHistorySelectedBatchId = null;
             if (inspectionHistoryDetailHeaderLabel != null)
             {
@@ -653,16 +676,66 @@ namespace IntegratedImageProcessingApp.Forms
             }
         }
 
-        private void LoadInspectionHistoryDetails(string batchId)
+        private bool IsCurrentHistorySelection(int version, DateTime date, string batchId)
         {
-            InspectionHistoryBatchRecord record = inspectionHistoryStore.LoadBatch(
-                inspectionHistoryDatePicker.Value.Date, batchId);
-            if (record == null)
-            {
-                ResetInspectionHistoryDetails();
-                return;
-            }
+            return !IsDisposed && !Disposing && isInspectionHistoryActive &&
+                version == inspectionHistorySelectionVersion && inspectionHistoryDisplayedDate == date &&
+                string.Equals(inspectionHistoryRecordsGrid.CurrentRow?.Tag as string, batchId, StringComparison.Ordinal);
+        }
 
+        private void SyncInspectionHistorySelection(bool retry = false)
+        {
+            if (inspectionHistoryUpdatingRows || !isInspectionHistoryActive) return;
+            string batchId = inspectionHistoryRecordsGrid.CurrentRow?.Tag as string;
+            if (batchId == inspectionHistorySelectedBatchId && !(retry && inspectionHistoryDetailFailed)) return;
+            ResetInspectionHistoryDetails();
+            if (string.IsNullOrEmpty(batchId) || !inspectionHistoryDisplayedDate.HasValue) return;
+
+            inspectionHistorySelectedBatchId = batchId;
+            SetInspectionHistoryDetailMessage("正在讀取選取批次的明細…");
+            inspectionHistorySelectedRecord = ReadSelectedInspectionHistoryAsync(
+                inspectionHistorySelectionVersion, inspectionHistoryDisplayedDate.Value, batchId);
+        }
+
+        private void SetInspectionHistoryDetailMessage(string message)
+        {
+            inspectionHistoryDetailHeaderLabel.Text = "檢測明細　|　" + message;
+            inspectionHistorySizeEmptyLabel.Text = message;
+            inspectionHistoryDefectEmptyLabel.Text = message;
+        }
+
+        private async Task<InspectionHistoryBatchRecord> ReadSelectedInspectionHistoryAsync(
+            int version, DateTime date, string batchId)
+        {
+            await inspectionHistoryDetailReader.WaitAsync();
+            try
+            {
+                if (!IsCurrentHistorySelection(version, date, batchId)) return null;
+                var record = await Task.Run(() => inspectionHistoryStore.LoadBatch(date, batchId));
+                if (!IsCurrentHistorySelection(version, date, batchId)) return null;
+                if (record == null) throw new InvalidDataException("找不到選取的批次。");
+                DisplayInspectionHistoryDetails(record);
+                return record;
+            }
+            catch (Exception exception)
+            {
+                if (IsCurrentHistorySelection(version, date, batchId))
+                {
+                    ResetInspectionHistoryDetails();
+                    inspectionHistorySelectedBatchId = batchId;
+                    inspectionHistoryDetailFailed = true;
+                    SetInspectionHistoryDetailMessage("讀取失敗，可點選同一筆重試。" + exception.Message);
+                }
+                return null;
+            }
+            finally
+            {
+                inspectionHistoryDetailReader.Release();
+            }
+        }
+
+        private void DisplayInspectionHistoryDetails(InspectionHistoryBatchRecord record)
+        {
             inspectionHistoryDetailHeaderLabel.Text = "檢測明細　|　" +
                 record.InspectedAt.ToString("HH:mm:ss", CultureInfo.CurrentCulture) + "　|　" +
                 (string.IsNullOrWhiteSpace(record.RecipeName) ? "未指定 Recipe" : record.RecipeName) + "　|　" +
@@ -711,6 +784,8 @@ namespace IntegratedImageProcessingApp.Forms
 
             inspectionHistorySizeEmptyLabel.Visible = inspectionHistorySizeGrid.Rows.Count == 0;
             inspectionHistoryDefectEmptyLabel.Visible = inspectionHistoryDefectGrid.Rows.Count == 0;
+            inspectionHistorySizeEmptyLabel.Text = "此批次沒有尺寸明細。";
+            inspectionHistoryDefectEmptyLabel.Text = "此批次沒有缺陷明細。";
             if (!record.JudgementComplete)
             {
                 inspectionHistorySizeEmptyLabel.Text = "本次判定未完成：" + (record.UndeterminedReason ?? "原因未記錄");
@@ -760,7 +835,7 @@ namespace IntegratedImageProcessingApp.Forms
             }
         }
 
-        private void SaveCameraInspectionHistory(string imageIdentity, string imagePath, long sequenceNumber)
+        private async Task SaveCameraInspectionHistory(string imageIdentity, string imagePath, long sequenceNumber)
         {
             if (string.IsNullOrWhiteSpace(imageIdentity) ||
                 !imageIdentity.StartsWith(CameraMemoryImageIdentityPrefix, StringComparison.Ordinal))
@@ -774,7 +849,7 @@ namespace IntegratedImageProcessingApp.Forms
                 return;
             }
 
-            SaveInspectionHistoryRecord(
+            await SaveInspectionHistoryRecord(
                 snapshot,
                 GetCameraInspectionCapturedAt(imagePath),
                 sequenceNumber,
@@ -782,98 +857,99 @@ namespace IntegratedImageProcessingApp.Forms
                 false);
         }
 
-        private void SaveManualObjectDetectionResultReviewHistory()
+        private async Task<bool> SaveManualObjectDetectionResultReviewHistory()
         {
             if (cameraDeviceSettings == null || !cameraDeviceSettings.RecordResultReviewRuns ||
                 isInspectionHistoryRerunActive)
             {
-                return;
+                return true;
             }
 
             ObjectDetectionResultReviewSnapshot snapshot = objectDetectionResultReviewSnapshot;
             if (snapshot == null || !snapshot.JudgementComplete || string.IsNullOrWhiteSpace(snapshot.ImagePath))
             {
-                return;
+                return true;
             }
 
-            bool keepImage = cameraDeviceSettings.KeepResultReviewImages;
-            string imagePath = string.Empty;
-            bool archiveSourceImage = false;
-            if (keepImage)
-            {
-                imagePath = snapshot.ImagePath;
-                if (imagePath.StartsWith(CameraMemoryImageIdentityPrefix, StringComparison.Ordinal))
-                {
-                    if (!string.Equals(latestCameraInspectionFrameIdentity, imagePath, StringComparison.Ordinal) ||
-                        string.IsNullOrWhiteSpace(latestCameraInspectionFramePath))
-                    {
-                        SetCameraInspectionStatus("檢測已完成，但無法保存歷史資料：找不到相機原圖路徑。");
-                        return;
-                    }
-                    imagePath = latestCameraInspectionFramePath;
-                }
-
-                if (!File.Exists(imagePath) && !IsOwnedCameraInspectionImagePath(imagePath))
-                {
-                    SetCameraInspectionStatus("檢測已完成，但無法保存歷史資料：原始圖片檔不存在。");
-                    return;
-                }
-                archiveSourceImage = !IsOwnedCameraInspectionImagePath(imagePath);
-            }
-
-            SaveInspectionHistoryRecord(
-                snapshot,
-                DateTime.Now,
-                -1,
-                imagePath,
-                archiveSourceImage);
+            return await SaveInspectionHistoryRecord(snapshot, DateTime.Now, -1, string.Empty,
+                cameraDeviceSettings.KeepResultReviewImages);
         }
 
-        private void SaveInspectionHistoryRecord(
+        private sealed class ManualHistoryImage : IDisposable
+        {
+            private readonly InspectionImageFile file;
+            private readonly LargeImageSource memory;
+
+            internal ManualHistoryImage(ObjectDetectionResultReviewSnapshot snapshot)
+            {
+                if (snapshot.OriginalFile != null) file = snapshot.OriginalFile.Retain();
+                else if (snapshot.OriginalLargeSource != null && snapshot.OriginalLargeSource.IsMemoryBacked)
+                    memory = snapshot.OriginalLargeSource.AddReference();
+            }
+
+            internal void Save(InspectionHistoryStore store, InspectionHistoryBatchRecord record)
+            {
+                if (file == null && memory == null)
+                    throw new InvalidOperationException("找不到本次檢測的原圖來源。");
+                string directory = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "snapshot",
+                    record.InspectedAt.ToString("yyyyMMdd", CultureInfo.InvariantCulture));
+                Directory.CreateDirectory(directory);
+                string extension = file == null ? ".tif" : Path.GetExtension(file.OriginalPath);
+                string destination = Path.Combine(directory, "result_review_" + record.BatchId + extension);
+                string temporary = Path.Combine(directory, "result_review_" + record.BatchId + ".partial" + extension);
+                try
+                {
+                    if (file != null) File.Copy(file.WorkingPath, temporary, false);
+                    else SaveCameraInspectionImage(memory, temporary);
+                    File.Move(temporary, destination);
+                    record.ImagePath = store.GetStoredPath(destination);
+                    record.ExecutionSnapshot.ImageSaveState = "Saved";
+                }
+                finally
+                {
+                    if (File.Exists(temporary)) File.Delete(temporary);
+                }
+            }
+
+            public void Dispose()
+            {
+                if (file != null) file.Release();
+                if (memory != null) memory.ReleaseReference();
+            }
+        }
+
+        private async Task<bool> SaveInspectionHistoryRecord(
             ObjectDetectionResultReviewSnapshot snapshot,
             DateTime inspectedAt,
             long sequenceNumber,
             string imagePath,
             bool archiveSourceImage)
         {
+            if (snapshot == null) return false;
+            string batchId = Guid.NewGuid().ToString("N");
             try
             {
-                if (snapshot == null)
-                {
-                    return;
-                }
-
                 var record = new InspectionHistoryBatchRecord
                 {
-                    BatchId = Guid.NewGuid().ToString("N"),
+                    BatchId = batchId,
                     InspectedAt = inspectedAt,
                     CameraSequence = sequenceNumber,
                     ParameterId = snapshot.ParameterId,
                     ImagePath = archiveSourceImage
                         ? string.Empty
-                        : (inspectionHistoryStore == null
-                            ? imagePath : inspectionHistoryStore.GetStoredPath(imagePath)),
+                        : inspectionHistoryStore.GetStoredPath(imagePath),
                     JudgementComplete = snapshot.JudgementComplete,
                     UndeterminedReason = snapshot.UndeterminedReason,
                     ImageWidth = snapshot.ImageWidth,
                     ImageHeight = snapshot.ImageHeight,
-                    RecipeId = systemParameters == null ? string.Empty : systemParameters.ActiveDetectionRecipeId,
-                    RecipeName = snapshot.Parameter == null
+                    RecipeId = snapshot.SourceSettings == null ? string.Empty : snapshot.SourceSettings.ActiveDetectionRecipeId,
+                    RecipeName = !string.IsNullOrWhiteSpace(snapshot.RecipeName) ? snapshot.RecipeName : snapshot.Parameter == null
                         ? "未指定 Recipe"
                         : (string.IsNullOrWhiteSpace(snapshot.Parameter.DisplayName)
                             ? snapshot.Parameter.Id : snapshot.Parameter.DisplayName)
                 };
-                record.ExecutionSnapshot = new InspectionHistoryExecutionSnapshot
-                {
-                    XMillimetersPerPixel = GetCameraXMillimetersPerPixel(),
-                    YMillimetersPerPixel = GetCameraYMillimetersPerPixel(),
-                    MillimeterConversionEnabled = IsCameraMillimeterConversionEnabled(),
-                    SoftwareId = cameraDeviceSettings == null ? 0 : cameraDeviceSettings.SoftwareId,
-                    ProgramName = cameraDeviceSettings == null ? string.Empty : cameraDeviceSettings.ProgramName,
-                    ApplicationVersion = typeof(MainForm).Assembly.GetName().Version == null
-                        ? string.Empty
-                        : typeof(MainForm).Assembly.GetName().Version.ToString()
-                };
+                record.ExecutionSnapshot = (InspectionHistoryExecutionSnapshot)CloneObjectDetectionResultReviewModel(
+                    snapshot.ExecutionSettings ?? CaptureInspectionExecutionSettings());
 
                 IList<ObjectDetectionDefectIntegrationGroup> groups = snapshot.IntegrationGroups ??
                     new List<ObjectDetectionDefectIntegrationGroup>();
@@ -883,34 +959,28 @@ namespace IntegratedImageProcessingApp.Forms
                 Dictionary<int, Point> gridPositions = snapshot.ObjectGridPositions ??
                     CreateObjectDetectionResultReviewObjectGridPositions(snapshot.Objects);
                 var sizeByObject = new Dictionary<int, List<InspectionHistoryDetailRecord>>();
-                if (objectDetectionResultReviewMeasurementsGrid != null)
+                foreach (ResultReviewMeasurementRowResult row in snapshot.MeasurementRows ?? new List<ResultReviewMeasurementRowResult>())
                 {
-                    foreach (DataGridViewRow row in objectDetectionResultReviewMeasurementsGrid.Rows)
+                    int objectNumber = row.DetectedObject.Number;
+                    List<InspectionHistoryDetailRecord> details;
+                    if (!sizeByObject.TryGetValue(objectNumber, out details))
+                        sizeByObject[objectNumber] = details = new List<InspectionHistoryDetailRecord>();
+                    var stats = row.Statistics;
+                    var measurement = row.Record;
+                    details.Add(new InspectionHistoryDetailRecord
                     {
-                        if (row.IsNewRow) continue;
-                        int objectNumber;
-                        if (row.Cells.Count < 11 || !int.TryParse(Convert.ToString(row.Cells[0].Value), out objectNumber)) continue;
-                        List<InspectionHistoryDetailRecord> details;
-                        if (!sizeByObject.TryGetValue(objectNumber, out details))
-                        {
-                            details = new List<InspectionHistoryDetailRecord>();
-                            sizeByObject[objectNumber] = details;
-                        }
-                        string unit = Convert.ToString(row.Cells[9].Value);
-                        string measured = "最小 " + Convert.ToString(row.Cells[6].Value) +
-                            "／平均 " + Convert.ToString(row.Cells[7].Value) +
-                            "／最大 " + Convert.ToString(row.Cells[8].Value) +
-                            (string.IsNullOrWhiteSpace(unit) ? string.Empty : " " + unit);
-                        details.Add(new InspectionHistoryDetailRecord
-                        {
-                            Title = Convert.ToString(row.Cells[2].Value) + " (#" + Convert.ToString(row.Cells[1].Value) + ")",
-                            Measured = measured,
-                            Condition = Convert.ToString(row.Cells[10].Value),
-                            Result = string.Empty,
-                            Description = Convert.ToString(row.Cells[3].Value) + "，" +
-                                Convert.ToString(row.Cells[4].Value) + "，線數 " + Convert.ToString(row.Cells[5].Value)
-                        });
-                    }
+                        Title = measurement.Name + " (#" + measurement.Number + ")",
+                        Minimum = stats == null ? (double?)null : stats.Minimum,
+                        Average = stats == null ? (double?)null : stats.Average,
+                        Maximum = stats == null ? (double?)null : stats.Maximum,
+                        Unit = stats == null ? string.Empty : stats.Unit,
+                        Measured = stats == null ? string.Empty : "最小 " + FormatObjectDetectionReviewValue(stats.Minimum) +
+                            "／平均 " + FormatObjectDetectionReviewValue(stats.Average) + "／最大 " +
+                            FormatObjectDetectionReviewValue(stats.Maximum) + " " + stats.Unit,
+                        Condition = stats == null ? "無法量測：" + row.Error : "完成",
+                        Result = string.Empty,
+                        Description = measurement.Mode + "，" + measurement.Direction + "，線數 " + measurement.LineCount
+                    });
                 }
                 foreach (ResultReviewGoodJudgementObject judgement in
                     objectDetectionResultReviewGoodJudgementResults ?? new List<ResultReviewGoodJudgementObject>())
@@ -920,6 +990,16 @@ namespace IntegratedImageProcessingApp.Forms
                     {
                         details = new List<InspectionHistoryDetailRecord>();
                         sizeByObject[judgement.ObjectNumber] = details;
+                    }
+                    if ((judgement.Conditions == null || judgement.Conditions.Count == 0) &&
+                        !string.IsNullOrEmpty(judgement.Reason))
+                    {
+                        details.Add(new InspectionHistoryDetailRecord
+                        {
+                            Title = "尺寸判定",
+                            Condition = judgement.Reason,
+                            Result = FormatInspectionHistoryGrade(judgement.Grade.ToString())
+                        });
                     }
                     foreach (ResultReviewGoodJudgementCondition condition in
                         judgement.Conditions ?? new List<ResultReviewGoodJudgementCondition>())
@@ -987,6 +1067,16 @@ namespace IntegratedImageProcessingApp.Forms
                                 "；來源候選 " + (group.Candidates == null ? 0 : group.Candidates.Count).ToString(CultureInfo.CurrentCulture)
                         });
                     }
+                    VisionPart visionPart;
+                    if (snapshot.VisionResults != null && snapshot.VisionResults.TryGetValue(detected.Number, out visionPart))
+                    {
+                        item.DefectDetails.Add(new InspectionHistoryDetailRecord { Title = "VisionAuto", Result = visionPart.Grade.ToString(),
+                            Measured = visionPart.Marks.Count.ToString(), Description = visionPart.Description });
+                        foreach (var mark in visionPart.Marks)
+                            item.DefectDetails.Add(new InspectionHistoryDetailRecord { Title = "VisionAuto " + mark.Type,
+                                Result = visionPart.Grade.ToString(), Description = "原圖像素四角 " + string.Join(" / ",
+                                    mark.Corners.Select(p => string.Format(CultureInfo.InvariantCulture, "({0:0.##}, {1:0.##})", p.X, p.Y))) });
+                    }
                     if (item.DefectDetails.Count == 0)
                     {
                         item.DefectDetails.Add(new InspectionHistoryDetailRecord
@@ -1016,93 +1106,100 @@ namespace IntegratedImageProcessingApp.Forms
                 record.CombinedPendingCount = record.Objects.Count(item => item.CombinedGrade == "Pending");
 
                 SystemParameterSettings settingsSnapshot = (SystemParameterSettings)
-                    CloneObjectDetectionResultReviewModel(systemParameters);
-                if (inspectionHistoryStore == null)
-                {
-                    inspectionHistoryStore = new InspectionHistoryStore(AppDomain.CurrentDomain.BaseDirectory);
-                }
+                    CloneObjectDetectionResultReviewModel(snapshot.SourceSettings ?? systemParameters);
                 InspectionHistoryStore store = inspectionHistoryStore;
-                string fallbackRecipeName = record.RecipeName;
-                Task.Run(delegate
+                TaskCompletionSource<string> cameraArchive = null;
+                if (!archiveSourceImage)
+                    pendingImageSaveResults.TryRemove(imagePath ?? string.Empty, out cameraArchive);
+                bool resolveRecipeName = string.IsNullOrWhiteSpace(snapshot.RecipeName);
+                using (var image = archiveSourceImage ? new ManualHistoryImage(snapshot) : null)
                 {
-                    try
+                    var staged = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    reservedHistoryBatches.TryAdd(batchId, 0);
+                    string rejectionReason;
+                    if (!inspectionHistorySaveQueue.TryEnqueue(delegate
                     {
-                        if (archiveSourceImage)
-                        {
-                            try
-                            {
-                                string imageDirectory = Path.Combine(
-                                    AppDomain.CurrentDomain.BaseDirectory,
-                                    "snapshot",
-                                    inspectedAt.ToString("yyyyMMdd", CultureInfo.InvariantCulture));
-                                Directory.CreateDirectory(imageDirectory);
-                                string archivedImagePath = Path.Combine(
-                                    imageDirectory,
-                                    "result_review_" + inspectedAt.ToString("yyyyMMdd_HHmmss_fff", CultureInfo.InvariantCulture) +
-                                    "_" + Guid.NewGuid().ToString("N") + Path.GetExtension(imagePath));
-                                File.Copy(imagePath, archivedImagePath, false);
-                                record.ImagePath = store.GetStoredPath(archivedImagePath);
-                            }
-                            catch (Exception copyException)
-                            {
-                                System.Diagnostics.Debug.WriteLine(
-                                    "Inspection image archive failed; keeping source path: " + copyException);
-                                record.ImagePath = store.GetStoredPath(imagePath);
-                            }
-                        }
-                        record.RecipeSnapshotPath = store.SaveRecipeSnapshot(settingsSnapshot);
-                        record.RecipeName = fallbackRecipeName;
                         try
                         {
-                            DetectionRecipeCatalogEntry activeRecipe = new DetectionRecipeCatalogService(
-                                AppDomain.CurrentDomain.BaseDirectory).LoadParameterList().FirstOrDefault(item =>
-                                    string.Equals(item.Id, record.RecipeId, StringComparison.Ordinal));
-                            if (activeRecipe != null && !string.IsNullOrWhiteSpace(activeRecipe.DisplayName))
+                            // Reservation alone is not acceptance. The caller awaits the disk write.
+                            if (!staged.Task.GetAwaiter().GetResult()) return;
+                            if (record.ExecutionSnapshot.ImageSaveState == InspectionHistoryStore.AwaitingCameraArchive)
                             {
-                                record.RecipeName = activeRecipe.DisplayName;
+                                record.ExecutionSnapshot.ImageSaveState = cameraArchive.Task.GetAwaiter().GetResult();
+                                store.WritePendingBatch(record);
                             }
+                            store.CommitPendingBatch(record);
+                            PostSavedInspectionHistoryBatch(record);
                         }
-                        catch (Exception recipeCatalogException)
+                        catch (Exception error)
                         {
-                            System.Diagnostics.Debug.WriteLine(
-                                "Recipe display-name lookup failed; saving history with captured name: " +
-                                recipeCatalogException);
+                            SetCameraInspectionStatus("歷史批次 " + batchId + " 已保留待補寫：" + error.Message);
                         }
-                        store.SaveBatch(record);
-                        if (IsHandleCreated && !IsDisposed)
-                        {
-                            BeginInvoke(new Action(delegate
-                            {
-                                if (isInspectionHistoryActive) RefreshInspectionHistory();
-                            }));
-                        }
-                    }
-                    catch (Exception exception)
+                        finally { byte unused; reservedHistoryBatches.TryRemove(batchId, out unused); }
+                    }, out rejectionReason))
                     {
-                        System.Diagnostics.Debug.WriteLine("Inspection history save failed: " + exception);
-                        if (IsHandleCreated && !IsDisposed)
-                        {
-                            try
-                            {
-                                BeginInvoke(new Action(delegate
-                                {
-                                    SetCameraInspectionStatus("檢測已完成，但歷史紀錄保存失敗：" + exception.Message);
-                                }));
-                            }
-                            catch (InvalidOperationException) { }
-                        }
+                        byte unused;
+                        reservedHistoryBatches.TryRemove(batchId, out unused);
+                        throw new InvalidOperationException(rejectionReason);
                     }
-                });
+
+                    try
+                    {
+                        await Task.Run(delegate
+                        {
+                            record.RecipeSnapshotPath = store.SaveRecipeSnapshot(settingsSnapshot);
+                            if (resolveRecipeName)
+                            {
+                                try
+                                {
+                                    var recipe = new DetectionRecipeCatalogService(AppDomain.CurrentDomain.BaseDirectory)
+                                        .LoadParameterList().FirstOrDefault(item => item.Id == record.RecipeId);
+                                    if (recipe != null && !string.IsNullOrWhiteSpace(recipe.DisplayName))
+                                        record.RecipeName = recipe.DisplayName;
+                                }
+                                catch (Exception error) { System.Diagnostics.Debug.WriteLine(error); }
+                            }
+                            if (image != null)
+                            {
+                                try { image.Save(store, record); }
+                                catch (Exception error)
+                                {
+                                    record.ImagePath = string.Empty;
+                                    record.ExecutionSnapshot.ImageSaveState = "Failed: " + error.Message;
+                                    SetCameraInspectionStatus("歷史批次 " + batchId + " 原圖保存失敗：" + error.Message);
+                                }
+                            }
+                            else if (cameraArchive != null)
+                                record.ExecutionSnapshot.ImageSaveState = cameraArchive.Task.IsCompleted
+                                    ? cameraArchive.Task.GetAwaiter().GetResult() : InspectionHistoryStore.AwaitingCameraArchive;
+                            else record.ExecutionSnapshot.ImageSaveState = File.Exists(store.ResolveStoredPath(record.ImagePath)) ? "Saved" : "NotSaved";
+
+                            store.WritePendingBatch(record);
+                        });
+                        staged.SetResult(true);
+                        return true;
+                    }
+                    finally { staged.TrySetResult(false); }
+                }
             }
-            catch (Exception exception)
+            catch (Exception error)
             {
-                System.Diagnostics.Debug.WriteLine("Unable to create inspection history record: " + exception);
+                string reason = error.Message;
+                try
+                {
+                    await Task.Run(() => inspectionHistoryStore.WriteRejection(batchId, inspectedAt, sequenceNumber,
+                        snapshot.ParameterId, reason));
+                }
+                catch (Exception auditError) { reason += "；拒收紀錄也無法寫入：" + auditError.Message; }
+                SetCameraInspectionStatus("歷史批次 " + batchId + " 未接納：" + reason);
+                return false;
             }
         }
 
         private static string GetInspectionHistoryDefectSource(ObjectDetectionDefectIntegrationCandidate candidate)
         {
             if (candidate == null) return "缺陷";
+            if (candidate.IsVisionAuto) return GetVisionDefectSourceLabel(candidate.VisionDefectType);
             if (candidate.IsFrequency) return candidate.FrequencyIndex > 0 ? "頻域異常二" : "頻域異常";
             string core = string.IsNullOrWhiteSpace(candidate.CoreKey) ? "缺陷條件" : candidate.CoreKey;
             return candidate.IsBright.HasValue ? core + (candidate.IsBright.Value ? "亮部" : "暗部") : core;
@@ -1127,10 +1224,11 @@ namespace IntegratedImageProcessingApp.Forms
             return DateTime.Now;
         }
 
-        private void StartInspectionHistoryRerun(
+        private async Task StartInspectionHistoryRerun(
             InspectionHistoryBatchRecord record,
             string snapshotPath,
-            string imagePath)
+            string imagePath,
+            int selectionVersion)
         {
             if (selectedMainFormRole == MainFormRole.Operator)
             {
@@ -1139,17 +1237,14 @@ namespace IntegratedImageProcessingApp.Forms
                 return;
             }
 
+            IDisposable transition = null;
             try
             {
                 InspectionHistoryExecutionSnapshot executionSnapshot = record == null
                     ? null : record.ExecutionSnapshot;
-                if (executionSnapshot == null ||
-                    executionSnapshot.XMillimetersPerPixel <= 0.0 ||
-                    executionSnapshot.YMillimetersPerPixel <= 0.0 ||
-                    double.IsNaN(executionSnapshot.XMillimetersPerPixel) ||
-                    double.IsNaN(executionSnapshot.YMillimetersPerPixel) ||
-                    double.IsInfinity(executionSnapshot.XMillimetersPerPixel) ||
-                    double.IsInfinity(executionSnapshot.YMillimetersPerPixel))
+                if (executionSnapshot == null || (executionSnapshot.MillimeterConversionEnabled &&
+                    GetMillimeterCalibrationError(executionSnapshot.XMillimetersPerPixel,
+                        executionSnapshot.YMillimetersPerPixel) != null))
                 {
                     throw new InvalidDataException(
                         "這筆歷史紀錄沒有有效的相機精度快照，無法保證尺寸單位與結果一致，因此未開始重新檢測。新建立的歷史紀錄會保存此設定。");
@@ -1188,109 +1283,95 @@ namespace IntegratedImageProcessingApp.Forms
                         "為避免選錯參數，已取消重新檢測；請先由操作人員確認該次使用的參數。");
                 }
 
-                inspectionHistoryPreviousSystemParameters = systemParameters;
-                inspectionHistoryPreviousCalibrationOverride = inspectionHistoryCalibrationOverride;
-                inspectionHistoryPreviousActiveParameterId = activeObjectDetectionParameterId;
-                inspectionHistoryPreviousReviewParameterId = objectDetectionResultReviewSelectedParameterId;
-                inspectionHistoryPreviousReferenceImageSize = objectDetectionResultReviewReferenceImageSize;
-                isInspectionHistoryRerunActive = true;
-                inspectionHistoryCalibrationOverride = executionSnapshot;
-                historical.LastImagePath = imagePath;
-                historical.ActiveDetectionRecipeId = record.RecipeId ?? string.Empty;
-                systemParameters = historical;
-                activeObjectDetectionParameterId = historicalParameter.Id;
-                objectDetectionResultReviewSelectedParameterId = activeObjectDetectionParameterId;
-                objectDetectionResultReviewReferenceImageSize = Size.Empty;
-                objectDetectionResultReviewImagePath = string.Empty;
-                Interlocked.Increment(ref detectionRecipeGeneration);
-
+                if (isInspectionHistoryRerunActive) return;
                 int reviewIndex = functionListBox.Items.IndexOf(ObjectDetectionResultReviewMenuText);
                 if (reviewIndex < 0) throw new InvalidOperationException("找不到「參數結果確認」功能入口。");
-                functionListBox.SelectedIndex = reviewIndex;
-                SetCameraInspectionStatus("已載入歷史 Recipe「" + record.RecipeName + "」，正在重新檢測" +
-                    (record.CameraSequence > 0
-                        ? "影像 #" + record.CameraSequence.ToString(CultureInfo.CurrentCulture)
-                        : "參數結果確認圖片") + "。");
-                BeginInvoke(new Action(async delegate
+
+                transition = await EnterDetectionRecipeTransitionAsync("載入歷史影像");
+                CancellationToken cancellation = detectionRecipeCancellationTokenSource.Token;
+                int generation = detectionRecipeGeneration;
+                using (PreparedOriginalImage prepared = await PrepareOriginalImageAsync(imagePath, cancellation))
                 {
-                    try { await LoadInspectionHistoryImageAndRunAsync(imagePath, historicalParameter.Id); }
-                    catch (Exception exception)
-                    {
-                        RestoreInspectionHistoryRerunContext();
-                        int historyIndex = functionListBox.Items.IndexOf(InspectionHistoryMenuText);
-                        if (historyIndex >= 0) functionListBox.SelectedIndex = historyIndex;
-                        MessageBox.Show(this, "歷史影像重新檢測失敗：\r\n" + exception.Message,
-                            "歷史資料", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                    }
-                }));
+                    if (!IsCurrentHistorySelection(selectionVersion, record.InspectedAt.Date, record.BatchId) ||
+                        selectedMainFormRole == MainFormRole.Operator) return;
+                    inspectionHistoryPreviousSystemParameters = systemParameters;
+                    inspectionHistoryPreviousCalibrationOverride = inspectionHistoryCalibrationOverride;
+                    inspectionHistoryPreviousActiveParameterId = activeObjectDetectionParameterId;
+                    inspectionHistoryPreviousReviewParameterId = objectDetectionResultReviewSelectedParameterId;
+                    inspectionHistoryPreviousReferenceImageSize = objectDetectionResultReviewReferenceImageSize;
+                    inspectionHistoryPreviousTcpResult = latestPublishedInspectionResult;
+                    inspectionHistoryPreviousImage = new PreparedOriginalImage { FilePath = systemParameters.LastImagePath };
+                    isInspectionHistoryRerunActive = true;
+                    inspectionHistoryNeedsReviewRefresh = false;
+                    inspectionHistoryCalibrationOverride = executionSnapshot;
+                    historical.ActiveDetectionRecipeId = record.RecipeId ?? string.Empty;
+                    systemParameters = historical;
+                    activeObjectDetectionParameterId = historicalParameter.Id;
+                    objectDetectionResultReviewSelectedParameterId = historicalParameter.Id;
+                    CommitPreparedOriginalImage(prepared, cancellation, inspectionHistoryPreviousImage);
+                    objectDetectionResultReviewImagePath = imagePath;
+                    objectDetectionResultReviewReferenceImageSize = prepared.Size;
+                    functionListBox.SelectedIndex = reviewIndex;
+                    if (!IsObjectDetectionResultReviewUiAvailable())
+                        throw new InvalidOperationException("參數結果確認頁面尚未就緒。");
+                    objectDetectionResultReviewImageLabel.Text = "歷史影像：" + Path.GetFileName(imagePath) + "  (" +
+                        prepared.Size.Width.ToString("N0") + " x " + prepared.Size.Height.ToString("N0") + ")";
+                    RefreshObjectDetectionFlatFieldDisplay();
+                    RefreshObjectDetectionMeasurementDisplay();
+                    RefreshObjectDetectionDefectDisplay();
+                }
+
+                var choice = objectDetectionResultReviewParameterComboBox.SelectedItem as ResultReviewParameterChoice;
+                if (choice == null || choice.Parameter == null || choice.Parameter.Id != historicalParameter.Id)
+                    throw new InvalidDataException("無法選定歷史紀錄指定的檢測參數。");
+                SetCameraInspectionStatus("正在以歷史 Recipe「" + record.RecipeName + "」重新檢測。");
+                transition.Dispose();
+                transition = null;
+                await RunObjectDetectionResultReviewAsync(InspectionRunSource.HistoryRerun);
+                EnsureDetectionRecipeGenerationIsCurrent(generation, cancellation);
+                if (objectDetectionResultReviewSnapshot == null ||
+                    objectDetectionResultReviewSnapshot.ParameterId != historicalParameter.Id)
+                    throw new InvalidDataException("歷史重新檢測未完成。");
+            }
+            catch (OperationCanceledException)
+            {
+                SetCameraInspectionStatus("歷史重跑已取消。");
             }
             catch (Exception exception)
             {
-                RestoreInspectionHistoryRerunContext();
-                MessageBox.Show(this, "無法確認歷史檢測參數：\r\n" + exception.Message,
+                if (transition != null && isInspectionHistoryRerunActive)
+                    RestoreInspectionHistoryRerunContext();
+                // The normal navigation path drains any remaining work before restoring.
+                if (functionListBox.SelectedItem as string == ObjectDetectionResultReviewMenuText)
+                    functionListBox.SelectedItem = InspectionHistoryMenuText;
+                MessageBox.Show(this, "歷史影像重新檢測失敗：\r\n" + exception.Message,
                     "歷史資料", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
+            finally { if (transition != null) transition.Dispose(); }
         }
 
-        private async Task LoadInspectionHistoryImageAndRunAsync(string imagePath, string expectedParameterId)
-        {
-            if (!IsObjectDetectionResultReviewUiAvailable())
-            {
-                throw new InvalidOperationException("參數結果確認頁面尚未就緒。");
-            }
-            Size imageSize = await Task.Run(() => LargeImageSource.ReadImageSize(imagePath));
-            isLoadingImage = true;
-            SetObjectDetectionResultReviewControlsEnabled(false);
-            try
-            {
-                ClearObjectDetectionResultReviewResults();
-                systemParameters.LastImagePath = imagePath;
-                await LoadImageIntoOriginalDisplaysAsync(imagePath, CancellationToken.None);
-                objectDetectionResultReviewImagePath = imagePath;
-                objectDetectionResultReviewReferenceImageSize = imageSize;
-                objectDetectionResultReviewImageLabel.Text = "歷史影像：" + Path.GetFileName(imagePath) + "  (" +
-                    imageSize.Width.ToString("N0", CultureInfo.CurrentCulture) + " x " +
-                    imageSize.Height.ToString("N0", CultureInfo.CurrentCulture) + ")";
-                RefreshObjectDetectionFlatFieldDisplay();
-                RefreshObjectDetectionMeasurementDisplay();
-                RefreshObjectDetectionDefectDisplay();
-            }
-            finally
-            {
-                isLoadingImage = false;
-                SetObjectDetectionResultReviewControlsEnabled(true);
-            }
-
-            ResultReviewParameterChoice selectedChoice = objectDetectionResultReviewParameterComboBox == null
-                ? null
-                : objectDetectionResultReviewParameterComboBox.SelectedItem as ResultReviewParameterChoice;
-            if (selectedChoice == null || selectedChoice.Parameter == null ||
-                !string.Equals(selectedChoice.Parameter.Id, expectedParameterId, StringComparison.Ordinal))
-            {
-                throw new InvalidDataException(
-                    "參數結果確認頁面未選到歷史紀錄指定的檢測參數，已取消運算以避免選錯。");
-            }
-
-            await RunObjectDetectionResultReviewAsync();
-            if (objectDetectionResultReviewSnapshot == null ||
-                !string.Equals(
-                    objectDetectionResultReviewSnapshot.ParameterId,
-                    expectedParameterId,
-                    StringComparison.Ordinal))
-            {
-                throw new InvalidDataException(
-                    "重新檢測使用的參數 ID 與歷史紀錄不一致，已取消本次結果。");
-            }
-        }
-
+        // The caller owns the recipe transition and has drained historical workers.
         private void RestoreInspectionHistoryRerunContext()
         {
             if (!isInspectionHistoryRerunActive) return;
-            systemParameters = inspectionHistoryPreviousSystemParameters ?? systemParameters;
-            inspectionHistoryCalibrationOverride = inspectionHistoryPreviousCalibrationOverride;
-            activeObjectDetectionParameterId = inspectionHistoryPreviousActiveParameterId;
-            objectDetectionResultReviewSelectedParameterId = inspectionHistoryPreviousReviewParameterId;
-            objectDetectionResultReviewReferenceImageSize = inspectionHistoryPreviousReferenceImageSize;
+            // Publish the restored settings after pixel exchange and before cache invalidation.
+            Action restoreSettings = delegate
+            {
+                systemParameters = inspectionHistoryPreviousSystemParameters;
+                inspectionHistoryCalibrationOverride = inspectionHistoryPreviousCalibrationOverride;
+                activeObjectDetectionParameterId = inspectionHistoryPreviousActiveParameterId;
+                objectDetectionResultReviewPreviousParameterId = inspectionHistoryPreviousActiveParameterId;
+                objectDetectionResultReviewSelectedParameterId = inspectionHistoryPreviousReviewParameterId;
+                objectDetectionResultReviewReferenceImageSize = inspectionHistoryPreviousReferenceImageSize;
+                objectDetectionResultReviewImagePath = systemParameters.LastImagePath;
+            };
+            if (inspectionHistoryPreviousImage.Slots[0] != null)
+                CommitPreparedOriginalImage(inspectionHistoryPreviousImage, CancellationToken.None, applySettings: restoreSettings);
+            else restoreSettings(); // Historical image preparation or exchange failed.
+            inspectionHistoryPreviousImage.Dispose();
+            inspectionHistoryPreviousImage = null;
+            latestPublishedInspectionResult = inspectionHistoryPreviousTcpResult;
+            inspectionHistoryPreviousTcpResult = null;
             inspectionHistoryPreviousSystemParameters = null;
             inspectionHistoryPreviousCalibrationOverride = null;
             isInspectionHistoryRerunActive = false;
@@ -1302,120 +1383,192 @@ namespace IntegratedImageProcessingApp.Forms
             RefreshInspectionHistory();
         }
 
-        private void RefreshInspectionHistory()
+        private void PostSavedInspectionHistoryBatch(InspectionHistoryBatchRecord record)
         {
-            if (inspectionHistoryRecordsGrid == null || inspectionHistoryStore == null)
-            {
-                return;
-            }
-
+            if (!IsHandleCreated || IsDisposed) return;
+            var summary = record.CopySummary();
             try
             {
-                DateTime date = inspectionHistoryDatePicker == null
-                    ? DateTime.Today : inspectionHistoryDatePicker.Value.Date;
-                IList<InspectionHistoryBatchRecord> allRecords = inspectionHistoryStore.LoadBatches(date);
-                string previousRecipe = inspectionHistoryRecipeFilter == null
-                    ? "全部 Recipe" : Convert.ToString(inspectionHistoryRecipeFilter.SelectedItem);
+                BeginInvoke(new Action(delegate
+                {
+                    if (!isInspectionHistoryActive || IsDisposed) return;
+                    // A save can commit after a background SELECT takes its snapshot.
+                    if (inspectionHistoryQueryArrivals != null) inspectionHistoryQueryArrivals.Add(summary);
+                    AddSavedInspectionHistoryBatch(summary);
+                }));
+            }
+            catch (InvalidOperationException) when (IsDisposed || Disposing || !IsHandleCreated) { }
+        }
+
+        private bool MatchesInspectionHistoryFilters(InspectionHistoryBatchRecord item)
+        {
+            if (!string.IsNullOrEmpty(inspectionHistoryDisplayedRecipe) && inspectionHistoryDisplayedRecipe != "全部 Recipe" &&
+                !string.Equals(item.RecipeName, inspectionHistoryDisplayedRecipe, StringComparison.OrdinalIgnoreCase))
+                return false;
+            switch (inspectionHistoryDisplayedStatus)
+            {
+                case "含 NG": return item.SizeNgCount > 0 || item.DefectNgCount > 0 || item.CombinedNgCount > 0;
+                case "含待確認": return !item.JudgementComplete || item.SizePendingCount > 0 ||
+                    item.DefectPendingCount > 0 || item.CombinedPendingCount > 0;
+                case "全部通過": return item.JudgementComplete && item.SizeNgCount == 0 && item.DefectNgCount == 0 &&
+                    item.CombinedNgCount == 0 && item.CombinedPendingCount == 0;
+                default: return true;
+            }
+        }
+
+        private void InsertInspectionHistoryRow(int index, InspectionHistoryBatchRecord record)
+        {
+            var rows = inspectionHistoryRecordsGrid.Rows;
+            object[] values = {
+                record.InspectedAt.ToString("HH:mm:ss", CultureInfo.CurrentCulture),
+                record.CameraSequence > 0 ? "影像 #" + record.CameraSequence.ToString(CultureInfo.CurrentCulture) : "參數確認",
+                string.IsNullOrWhiteSpace(record.RecipeName) ? "未指定 Recipe" : record.RecipeName,
+                record.ObjectCount.ToString(CultureInfo.CurrentCulture) + " 片",
+                FormatHistoryGradeSummary(record.SizeACount + record.SizeBCount, record.SizeNgCount, record.SizePendingCount),
+                FormatHistoryGradeSummary(record.DefectACount, record.DefectNgCount, record.DefectPendingCount),
+                FormatHistoryGradeSummary(record.CombinedACount + record.CombinedBCount, record.CombinedNgCount, record.CombinedPendingCount)
+            };
+            if (index == rows.Count) rows.Add(values);
+            else rows.Insert(index, values);
+            DataGridViewRow row = rows[index];
+            row.Tag = record.BatchId;
+            row.Cells[0].Tag = record.InspectedAt;
+            row.Cells[0].ToolTipText = (record.JudgementComplete ? string.Empty : record.UndeterminedReason ?? "判定未完成") +
+                "\r\n原圖保存：" + (record.ExecutionSnapshot == null ? "舊紀錄未保存狀態" : record.ExecutionSnapshot.ImageSaveState);
+            CountInspectionHistoryBatch(record);
+        }
+
+        private void AddSavedInspectionHistoryBatch(InspectionHistoryBatchRecord record)
+        {
+            if (record.InspectedAt.Date != inspectionHistoryDisplayedDate || !inspectionHistoryDayBatchIds.Add(record.BatchId)) return;
+            string recipe = record.RecipeName;
+            if (!string.IsNullOrWhiteSpace(recipe))
+            {
+                var items = inspectionHistoryRecipeFilter.Items;
+                int index = 1;
+                while (index < items.Count && StringComparer.CurrentCultureIgnoreCase.Compare((string)items[index], recipe) < 0)
+                    index++;
+                if (index == items.Count || !string.Equals((string)items[index], recipe, StringComparison.OrdinalIgnoreCase))
+                    items.Insert(index, recipe);
+            }
+            if (MatchesInspectionHistoryFilters(record))
+            {
+                var grid = inspectionHistoryRecordsGrid;
+                int lo = 0, hi = grid.Rows.Count;
+                while (lo < hi)
+                {
+                    int mid = lo + (hi - lo) / 2;
+                    if ((DateTime)grid.Rows[mid].Cells[0].Tag >= record.InspectedAt) lo = mid + 1;
+                    else hi = mid;
+                }
+                // Retain the actual cells/rows, whose indices shift on insertion.
+                var current = grid.CurrentCell;
+                int first = grid.FirstDisplayedScrollingRowIndex;
+                var topRow = first > 0 ? grid.Rows[first] : null;
+                inspectionHistoryUpdatingRows = true;
                 try
                 {
-                    inspectionHistoryRecipeFilter.BeginUpdate();
-                    inspectionHistoryRecipeFilter.Items.Clear();
-                    inspectionHistoryRecipeFilter.Items.Add("全部 Recipe");
-                    foreach (string recipe in allRecords.Select(item => item.RecipeName)
-                        .Where(item => !string.IsNullOrWhiteSpace(item))
-                        .Distinct(StringComparer.OrdinalIgnoreCase)
-                        .OrderBy(item => item, StringComparer.CurrentCultureIgnoreCase))
-                    {
-                        inspectionHistoryRecipeFilter.Items.Add(recipe);
-                    }
-                    int recipeIndex = inspectionHistoryRecipeFilter.Items.IndexOf(previousRecipe);
-                    inspectionHistoryRecipeFilter.SelectedIndex = recipeIndex >= 0 ? recipeIndex : 0;
+                    InsertInspectionHistoryRow(lo, record);
+                    if (grid.CurrentCell != current) grid.CurrentCell = current;
                 }
-                finally
-                {
-                    inspectionHistoryRecipeFilter.EndUpdate();
-                }
+                finally { inspectionHistoryUpdatingRows = false; }
+                if (topRow != null && grid.FirstDisplayedScrollingRowIndex != topRow.Index)
+                    grid.FirstDisplayedScrollingRowIndex = topRow.Index;
+                UpdateInspectionHistorySummary();
+            }
+            UpdateInspectionHistoryEmptyLabel();
+        }
 
-                string selectedRecipe = Convert.ToString(inspectionHistoryRecipeFilter.SelectedItem);
-                string selectedStatus = Convert.ToString(inspectionHistoryStatusFilter.SelectedItem);
-                IEnumerable<InspectionHistoryBatchRecord> filtered = allRecords;
-                if (!string.IsNullOrWhiteSpace(selectedRecipe) && selectedRecipe != "全部 Recipe")
-                {
-                    filtered = filtered.Where(item => string.Equals(
-                        item.RecipeName, selectedRecipe, StringComparison.OrdinalIgnoreCase));
-                }
-                if (selectedStatus == "含 NG")
-                {
-                    filtered = filtered.Where(item => item.SizeNgCount > 0 || item.DefectNgCount > 0 || item.CombinedNgCount > 0);
-                }
-                else if (selectedStatus == "含待確認")
-                {
-                    filtered = filtered.Where(item => !item.JudgementComplete || item.SizePendingCount > 0 ||
-                        item.DefectPendingCount > 0 || item.CombinedPendingCount > 0);
-                }
-                else if (selectedStatus == "全部通過")
-                {
-                    filtered = filtered.Where(item => item.JudgementComplete && item.SizeNgCount == 0 &&
-                        item.DefectNgCount == 0 && item.CombinedNgCount == 0 && item.CombinedPendingCount == 0);
-                }
+        private void UpdateInspectionHistoryEmptyLabel()
+        {
+            inspectionHistoryRecordsEmptyLabel.Text = inspectionHistoryDayBatchIds.Count == 0
+                ? "此日期尚無本機檢測紀錄。" : "目前篩選條件沒有符合的檢測紀錄。";
+            inspectionHistoryRecordsEmptyLabel.Visible = inspectionHistoryRecordsGrid.Rows.Count == 0;
+        }
 
-                List<InspectionHistoryBatchRecord> records = filtered.ToList();
-                inspectionHistoryRecordsGrid.Rows.Clear();
-                inspectionHistoryRecordsGrid.Tag = null;
-                inspectionHistorySelectedBatchId = null;
-                foreach (InspectionHistoryBatchRecord record in records)
+        private async void RefreshInspectionHistory()
+        {
+            if (inspectionHistoryRecordsGrid == null) return;
+            DateTime date = inspectionHistoryDatePicker.Value.Date;
+            string recipe = Convert.ToString(inspectionHistoryRecipeFilter.SelectedItem);
+            string status = Convert.ToString(inspectionHistoryStatusFilter.SelectedItem);
+            var arrivals = new List<InspectionHistoryBatchRecord>();
+            inspectionHistoryQueryArrivals = arrivals;
+            try
+            {
+                var records = await Task.Run(() => inspectionHistoryStore.LoadBatches(date));
+                if (inspectionHistoryQueryArrivals != arrivals || IsDisposed) return;
+                if (arrivals.Count > 0)
                 {
-                    int row = inspectionHistoryRecordsGrid.Rows.Add(
-                        record.InspectedAt.ToString("HH:mm:ss", CultureInfo.CurrentCulture),
-                        record.CameraSequence > 0
-                            ? "影像 #" + record.CameraSequence.ToString(CultureInfo.CurrentCulture)
-                            : "參數確認",
-                        string.IsNullOrWhiteSpace(record.RecipeName) ? "未指定 Recipe" : record.RecipeName,
-                        record.ObjectCount.ToString(CultureInfo.CurrentCulture) + " 片",
-                        FormatHistoryGradeSummary(record.SizeACount + record.SizeBCount,
-                            record.SizeNgCount, record.SizePendingCount),
-                        FormatHistoryGradeSummary(record.DefectACount,
-                            record.DefectNgCount, record.DefectPendingCount),
-                        FormatHistoryGradeSummary(record.CombinedACount + record.CombinedBCount,
-                            record.CombinedNgCount, record.CombinedPendingCount));
-                    inspectionHistoryRecordsGrid.Rows[row].Tag = record.BatchId;
-                    inspectionHistoryRecordsGrid.Rows[row].Cells[0].ToolTipText =
-                        record.JudgementComplete ? string.Empty : record.UndeterminedReason ?? "判定未完成";
+                    var ids = new HashSet<string>(records.Select(item => item.BatchId), StringComparer.Ordinal);
+                    records = records.Concat(arrivals.Where(item => item.InspectedAt.Date == date && ids.Add(item.BatchId)))
+                        .OrderByDescending(item => item.InspectedAt).ToList();
                 }
+                string selectedId = date == inspectionHistoryDisplayedDate
+                    ? inspectionHistoryRecordsGrid.CurrentRow?.Tag as string : null;
+                inspectionHistoryUpdatingRows = true;
+                inspectionHistoryDisplayedDate = date;
+                inspectionHistoryDisplayedStatus = status;
+                inspectionHistoryRecipeFilter.BeginUpdate();
+                try
+                {
+                    var items = inspectionHistoryRecipeFilter.Items;
+                    items.Clear();
+                    items.Add("全部 Recipe");
+                    foreach (string name in records.Select(item => item.RecipeName)
+                        .Where(name => !string.IsNullOrWhiteSpace(name)).Distinct(StringComparer.OrdinalIgnoreCase)
+                        .OrderBy(name => name, StringComparer.CurrentCultureIgnoreCase))
+                        items.Add(name);
+                    int selectedIndex = inspectionHistoryRecipeFilter.FindStringExact(recipe ?? string.Empty);
+                    inspectionHistoryRecipeFilter.SelectedIndex = Math.Max(0, selectedIndex);
+                    inspectionHistoryDisplayedRecipe = Convert.ToString(inspectionHistoryRecipeFilter.SelectedItem);
+                }
+                finally { inspectionHistoryRecipeFilter.EndUpdate(); }
 
-                inspectionHistoryRecordsEmptyLabel.Text = allRecords.Count == 0
-                    ? "此日期尚無本機檢測紀錄。"
-                    : "目前篩選條件沒有符合的檢測紀錄。";
-                inspectionHistoryRecordsEmptyLabel.Visible = records.Count == 0;
-                UpdateInspectionHistorySummary(records);
-                ResetInspectionHistoryDetails();
+                var grid = inspectionHistoryRecordsGrid;
+                grid.Rows.Clear();
+                inspectionHistoryDayBatchIds.Clear();
+                Array.Clear(inspectionHistoryTotals, 0, inspectionHistoryTotals.Length);
+                DataGridViewRow selectedRow = null;
+                foreach (var record in records)
+                {
+                    inspectionHistoryDayBatchIds.Add(record.BatchId);
+                    if (!MatchesInspectionHistoryFilters(record)) continue;
+                    int index = grid.Rows.Count;
+                    InsertInspectionHistoryRow(index, record);
+                    if (record.BatchId == selectedId) selectedRow = grid.Rows[index];
+                }
+                if (selectedRow == null)
+                {
+                    grid.CurrentCell = null;
+                    ResetInspectionHistoryDetails();
+                }
+                else
+                {
+                    grid.CurrentCell = selectedRow.Cells[0];
+                }
+                inspectionHistoryUpdatingRows = false;
+                SyncInspectionHistorySelection();
+                UpdateInspectionHistorySummary();
+                UpdateInspectionHistoryEmptyLabel();
             }
             catch (Exception exception)
             {
+                if (inspectionHistoryQueryArrivals != arrivals || IsDisposed) return;
+                inspectionHistoryDisplayedDate = null;
+                inspectionHistoryDayBatchIds.Clear();
+                Array.Clear(inspectionHistoryTotals, 0, inspectionHistoryTotals.Length);
+                UpdateInspectionHistorySummary();
                 inspectionHistoryRecordsGrid.Rows.Clear();
                 inspectionHistoryRecordsEmptyLabel.Text = "讀取歷史資料失敗：" + exception.Message;
                 inspectionHistoryRecordsEmptyLabel.Visible = true;
                 ResetInspectionHistoryDetails();
             }
-        }
-
-        private void InspectionHistoryRecordsGrid_CellClick(object sender, DataGridViewCellEventArgs e)
-        {
-            if (e.RowIndex < 0 || e.RowIndex >= inspectionHistoryRecordsGrid.Rows.Count)
+            finally
             {
-                return;
+                inspectionHistoryUpdatingRows = false;
+                if (inspectionHistoryQueryArrivals == arrivals) inspectionHistoryQueryArrivals = null;
             }
-
-            string recordId = inspectionHistoryRecordsGrid.Rows[e.RowIndex].Tag as string;
-            if (string.IsNullOrWhiteSpace(recordId) ||
-                string.Equals(recordId, inspectionHistorySelectedBatchId, StringComparison.Ordinal))
-            {
-                return;
-            }
-
-            inspectionHistorySelectedBatchId = recordId;
-            inspectionHistoryRecordsGrid.Tag = recordId;
-            LoadInspectionHistoryDetails(recordId);
         }
 
         private void InspectionHistoryRecordsGrid_CellMouseDown(object sender, DataGridViewCellMouseEventArgs e)
@@ -1428,32 +1581,32 @@ namespace IntegratedImageProcessingApp.Forms
             inspectionHistoryRecordsGrid.ClearSelection();
             inspectionHistoryRecordsGrid.Rows[e.RowIndex].Selected = true;
             inspectionHistoryRecordsGrid.CurrentCell = inspectionHistoryRecordsGrid.Rows[e.RowIndex].Cells[0];
-            string batchId = inspectionHistoryRecordsGrid.Rows[e.RowIndex].Tag as string;
-            if (!string.IsNullOrWhiteSpace(batchId) &&
-                !string.Equals(batchId, inspectionHistorySelectedBatchId, StringComparison.Ordinal))
-            {
-                inspectionHistorySelectedBatchId = batchId;
-                LoadInspectionHistoryDetails(batchId);
-            }
         }
 
-        private void InspectionHistoryRerunMenuItem_Click(object sender, EventArgs e)
+        private async void InspectionHistoryRerunMenuItem_Click(object sender, EventArgs e)
         {
-            if (inspectionHistoryRecordsGrid == null ||
-                inspectionHistoryRecordsGrid.SelectedRows.Count == 0)
+            if (inspectionHistoryStartingRerun) return;
+            inspectionHistoryStartingRerun = true;
+            try { await RerunSelectedInspectionHistoryAsync(); }
+            finally { inspectionHistoryStartingRerun = false; }
+        }
+
+        private async Task RerunSelectedInspectionHistoryAsync()
+        {
+            if (!inspectionHistoryDisplayedDate.HasValue || inspectionHistoryRecordsGrid == null ||
+                inspectionHistoryRecordsGrid.CurrentRow == null)
             {
                 return;
             }
 
-            string batchId = inspectionHistoryRecordsGrid.SelectedRows[0].Tag as string;
-            InspectionHistoryBatchRecord record = inspectionHistoryStore.LoadBatch(
-                inspectionHistoryDatePicker.Value.Date, batchId);
-            if (record == null)
-            {
-                MessageBox.Show(this, "找不到這筆歷史檢測資料。", "歷史資料",
-                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
-            }
+            SyncInspectionHistorySelection(true);
+            var selectedRecord = inspectionHistorySelectedRecord;
+            if (selectedRecord == null) return;
+            string batchId = inspectionHistorySelectedBatchId;
+            DateTime date = inspectionHistoryDisplayedDate.Value;
+            int version = inspectionHistorySelectionVersion;
+            InspectionHistoryBatchRecord record = await selectedRecord;
+            if (record == null || !IsCurrentHistorySelection(version, date, batchId)) return;
             string imagePath = inspectionHistoryStore.ResolveStoredPath(record.ImagePath);
             if (string.IsNullOrWhiteSpace(imagePath) || !File.Exists(imagePath))
             {
@@ -1469,7 +1622,7 @@ namespace IntegratedImageProcessingApp.Forms
                     "Recipe 快照遺失", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
-            StartInspectionHistoryRerun(record, snapshotPath, imagePath);
+            await StartInspectionHistoryRerun(record, snapshotPath, imagePath, version);
         }
     }
 }

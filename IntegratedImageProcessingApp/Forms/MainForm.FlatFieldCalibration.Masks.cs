@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -144,6 +144,17 @@ namespace IntegratedImageProcessingApp.Forms
         }
 
         private async Task ApplyObjectDetectionFlatFieldMaskAsync(
+            ObjectDetectionParameterSettings parameter, Label resultLabel, Button applyButton,
+            bool preserveCurrentProfile = false, bool rebuildMissingSources = false,
+            Action<long> masksComputed = null, Action<double> correctionComputed = null)
+        {
+            if (IsIndependentProcessingDuringInspection()) return;
+            await RunTrackedInspectionOperationAsync(() => ApplyObjectDetectionFlatFieldMaskCoreAsync(
+                parameter, resultLabel, applyButton, preserveCurrentProfile, rebuildMissingSources,
+                masksComputed, correctionComputed));
+        }
+
+        private async Task ApplyObjectDetectionFlatFieldMaskCoreAsync(
             ObjectDetectionParameterSettings parameter,
             Label resultLabel,
             Button applyButton,
@@ -275,7 +286,7 @@ namespace IntegratedImageProcessingApp.Forms
 
                 int[] failureCounts = new int[2];
                 Stopwatch maskBuildStopwatch = Stopwatch.StartNew();
-                bool completed = await Task.Run(
+                bool completed = await RunInspectionWorker(
                     delegate
                     {
                         if (!BuildObjectDetectionFlatFieldMaskOverlays(
@@ -307,11 +318,11 @@ namespace IntegratedImageProcessingApp.Forms
                 int failedCount = failureCounts[0];
                 int failedUseCount = failureCounts[1];
 
-                if (!IsDisposed && isObjectDetectionParameterImageLayout &&
+                if (!IsDisposed && (isObjectDetectionParameterImageLayout || inspectionExecutionSettings.Value != null) &&
                     generation == objectDetectionFlatFieldEvaluationGeneration &&
                     capturedImageGeneration == imageSourceGeneration &&
                     capturedObjectDefinitionGeneration == objectDefinitionResultGeneration &&
-                    string.Equals(activeObjectDetectionParameterId, parameterId, StringComparison.Ordinal) &&
+                    IsInspectionParameterCurrent(parameterId) &&
                     HasCompletedObjectDefinitionResult(definition, processingSignature) &&
                     !resultLabel.IsDisposed)
                 {
@@ -343,7 +354,7 @@ namespace IntegratedImageProcessingApp.Forms
                     objectDetectionFlatFieldPreviewDisplayControl.InvalidateImageView();
                     bool hasUseMasks = useMaskParameter == null ||
                         objectDetectionFlatFieldUseMaskOverlays.Count > 0;
-                    Label calibrationStatusLabel = isObjectDetectionResultReviewMode ||
+                    Label calibrationStatusLabel = inspectionExecutionSettings.Value != null || isObjectDetectionResultReviewMode ||
                         objectDetectionFlatFieldCalibrationStatusLabel == null ||
                         objectDetectionFlatFieldCalibrationStatusLabel.IsDisposed
                             ? resultLabel : objectDetectionFlatFieldCalibrationStatusLabel;
@@ -517,8 +528,7 @@ namespace IntegratedImageProcessingApp.Forms
             ObjectDetectionParameterSettings parameter)
         {
             if (parameter == null ||
-                !string.Equals(activeObjectDetectionParameterId, parameter.Id,
-                    StringComparison.Ordinal) ||
+                !IsInspectionParameterCurrent(parameter.Id) ||
                 string.IsNullOrWhiteSpace(parameter.FlatFieldMaskPrimaryId) ||
                 string.IsNullOrWhiteSpace(parameter.FlatFieldSavedProfileData) ||
                 !string.Equals(parameter.FlatFieldSavedSettingsSignature,
@@ -646,6 +656,7 @@ namespace IntegratedImageProcessingApp.Forms
 
         private void ClearObjectDetectionFlatFieldMaskOverlays()
         {
+            if (DeferInspectionSettingsInvalidation("flatfield-masks", () => ClearObjectDetectionFlatFieldMaskOverlays())) return;
             Interlocked.Increment(ref objectDetectionFlatFieldCalibrationGeneration);
             lock (objectDetectionFlatFieldMaskLock)
             {

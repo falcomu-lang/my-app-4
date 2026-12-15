@@ -527,6 +527,7 @@ namespace IntegratedImageProcessingApp.Services
             DefectIntegrationMergeDarkBright = false;
             DefectIntegrationIncludeFrequency = false;
             DefectIntegrationIncludeFrequency2 = false;
+            DefectIntegrationIncludeVisionAuto = true;
             DefectIntegrationMergeDistancePixels = 0;
             DefectFrequencyEnabled = true;
             DefectFrequencyScanHeight = 50;
@@ -741,9 +742,15 @@ namespace IntegratedImageProcessingApp.Services
 
         public bool DefectIntegrationIncludeFrequency2 { get; set; }
 
+        public bool DefectIntegrationIncludeVisionAuto { get; set; }
+
         public double DefectIntegrationMergeDistancePixels { get; set; }
 
         public bool DefectFrequencyEnabled { get; set; }
+        public bool VisionAutoEnabled { get; set; }
+        public string VisionAutoRecipePath { get; set; }
+        public string VisionAutoRecipeHash { get; set; }
+        public string VisionAutoRegionId { get; set; }
 
         public int DefectFrequencyScanHeight { get; set; }
 

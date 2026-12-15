@@ -739,6 +739,11 @@ namespace IntegratedImageProcessingApp.Services
                         0,
                         0,
                         1000000),
+                    DefectIntegrationIncludeVisionAuto = GetBool(sections, SectionObjectDetection, prefix + ".DefectIntegrationIncludeVisionAuto", true),
+                    VisionAutoEnabled = GetBool(sections, SectionObjectDetection, prefix + ".VisionAutoEnabled", false),
+                    VisionAutoRecipePath = GetValue(sections, SectionObjectDetection, prefix + ".VisionAutoRecipePath", string.Empty),
+                    VisionAutoRecipeHash = GetValue(sections, SectionObjectDetection, prefix + ".VisionAutoRecipeHash", string.Empty),
+                    VisionAutoRegionId = GetValue(sections, SectionObjectDetection, prefix + ".VisionAutoRegionId", string.Empty),
                     DefectFrequencyEnabled = GetBool(
                         sections,
                         SectionObjectDetection,
@@ -1271,8 +1276,13 @@ namespace IntegratedImageProcessingApp.Services
                     writer.WriteLine("{0}.DefectIntegrationMergeDarkBright={1}", prefix, parameter.DefectIntegrationMergeDarkBright ? "1" : "0");
                     writer.WriteLine("{0}.DefectIntegrationIncludeFrequency={1}", prefix, parameter.DefectIntegrationIncludeFrequency ? "1" : "0");
                     writer.WriteLine("{0}.DefectIntegrationIncludeFrequency2={1}", prefix, parameter.DefectIntegrationIncludeFrequency2 ? "1" : "0");
+                    writer.WriteLine("{0}.DefectIntegrationIncludeVisionAuto={1}", prefix, parameter.DefectIntegrationIncludeVisionAuto ? "1" : "0");
                     writer.WriteLine("{0}.DefectIntegrationMergeDistancePixels={1}", prefix, parameter.DefectIntegrationMergeDistancePixels.ToString("R", CultureInfo.InvariantCulture));
                     writer.WriteLine("{0}.DefectFrequencyEnabled={1}", prefix, parameter.DefectFrequencyEnabled ? "1" : "0");
+                    writer.WriteLine("{0}.VisionAutoEnabled={1}", prefix, parameter.VisionAutoEnabled ? "1" : "0");
+                    writer.WriteLine("{0}.VisionAutoRecipePath={1}", prefix, Escape(parameter.VisionAutoRecipePath));
+                    writer.WriteLine("{0}.VisionAutoRecipeHash={1}", prefix, Escape(parameter.VisionAutoRecipeHash));
+                    writer.WriteLine("{0}.VisionAutoRegionId={1}", prefix, Escape(parameter.VisionAutoRegionId));
                     writer.WriteLine("{0}.DefectFrequencyScanHeight={1}", prefix, parameter.DefectFrequencyScanHeight.ToString(CultureInfo.InvariantCulture));
                     writer.WriteLine("{0}.DefectFrequencyVerticalStretchPercent={1}", prefix, parameter.DefectFrequencyVerticalStretchPercent.ToString(CultureInfo.InvariantCulture));
                     writer.WriteLine("{0}.DefectFrequencySensitivity={1}", prefix, parameter.DefectFrequencySensitivity.ToString("R", CultureInfo.InvariantCulture));

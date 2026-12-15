@@ -152,6 +152,8 @@ namespace IntegratedImageProcessingApp.Forms
             objectDetectionResultReviewSelectedGoodJudgementObjectNumber = null;
             Dictionary<int, Point> gridPositions =
                 CreateObjectDetectionResultReviewObjectGridPositions(objects);
+            string calibrationError = IsCameraMillimeterConversionEnabled()
+                ? GetMillimeterCalibrationError(GetCameraXMillimetersPerPixel(), GetCameraYMillimetersPerPixel()) : null;
 
             foreach (ObjectDefinitionDetectedObject detectedObject in
                 objects ?? new List<ObjectDefinitionDetectedObject>())
@@ -173,6 +175,13 @@ namespace IntegratedImageProcessingApp.Forms
                     Grade = ResultReviewGoodJudgementGrade.Pending,
                     Conditions = new List<ResultReviewGoodJudgementCondition>()
                 };
+
+                if (calibrationError != null)
+                {
+                    result.Reason = calibrationError;
+                    objectDetectionResultReviewGoodJudgementResults.Add(result);
+                    continue;
+                }
 
                 foreach (ObjectDetectionGoodJudgementRuleSettings rule in
                     objectDetectionResultReviewGoodJudgementRules)
@@ -731,7 +740,7 @@ namespace IntegratedImageProcessingApp.Forms
             if (result.Conditions.Count == 0)
             {
                 objectDetectionResultReviewConditionsGrid.Rows.Add(
-                    string.Empty, "未設定尺寸良品判斷條件", string.Empty, string.Empty,
+                    string.Empty, result.Reason, string.Empty, string.Empty,
                     "待確認", string.Empty, string.Empty, "待確認");
             }
 

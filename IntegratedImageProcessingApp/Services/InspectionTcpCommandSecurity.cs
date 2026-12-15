@@ -8,6 +8,29 @@ namespace IntegratedImageProcessingApp.Services
 {
     public static class InspectionTcpCommandSecurity
     {
+        public static string CreateMessageSignature(string secret, InspectionTcpMessage message)
+        {
+            InspectionTcpMessage copy = InspectionTcpResultStore.CopyMessage(message);
+            copy.CommandSignature = null;
+            using (var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(secret)))
+                return Convert.ToBase64String(hmac.ComputeHash(Encoding.UTF8.GetBytes(InspectionTcpResultStore.Serialize(copy))));
+        }
+
+        public static bool VerifyMessageSignature(string secret, InspectionTcpMessage message)
+        {
+            if (string.IsNullOrWhiteSpace(secret) || string.IsNullOrWhiteSpace(message.CommandSignature)) return false;
+            try
+            {
+                byte[] supplied = Convert.FromBase64String(message.CommandSignature);
+                byte[] expected = Convert.FromBase64String(CreateMessageSignature(secret, message));
+                if (supplied.Length != expected.Length) return false;
+                int difference = 0;
+                for (int i = 0; i < expected.Length; i++) difference |= supplied[i] ^ expected[i];
+                return difference == 0;
+            }
+            catch (FormatException) { return false; }
+        }
+
         public static string CreateSignature(
             string secret,
             string commandId,

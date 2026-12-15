@@ -6,6 +6,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
+using IntegratedImageProcessingApp.Services;
 using Cv = OpenCvSharp;
 using SW = System.Windows;
 using SWM = System.Windows.Media;
@@ -22,6 +23,7 @@ namespace IntegratedImageProcessingApp.Controls
         private readonly object _sync = new object();
         private readonly string _filePath;
         private readonly FileStream _stream;
+        private readonly InspectionImageFile _inspectionFile;
         private readonly SWMI.BitmapFrame _frame;
         private LargeImageSource _backingSource;
         private Func<Rectangle, Bitmap> _tileBitmapFactory;
@@ -35,22 +37,38 @@ namespace IntegratedImageProcessingApp.Controls
         private bool _previewBuildQueued;
         private bool _disposed;
 
+        internal LargeImageSource(InspectionImageFile file) : this(file.WorkingPath)
+        {
+            _inspectionFile = file.Retain();
+        }
+
         public LargeImageSource(string filePath)
         {
             _filePath = filePath;
             _stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            var decoder = SWMI.BitmapDecoder.Create(_stream, SWMI.BitmapCreateOptions.PreservePixelFormat, SWMI.BitmapCacheOption.OnDemand);
-            _frame = decoder.Frames[0];
-            _frame.Freeze();
-            Width = _frame.PixelWidth;
-            Height = _frame.PixelHeight;
-            SourceIsGrayscale = IsGrayscalePixelFormat(_frame.Format);
-            _tileCache = new Dictionary<string, Bitmap>(StringComparer.Ordinal);
-            _tileOrder = new LinkedList<string>();
-            _pendingTiles = new HashSet<string>(StringComparer.Ordinal);
-            _previewLevels = new List<PreviewLevel>();
-            InitializePreviewLevels();
-            CreateFastPreview();
+            try
+            {
+                var decoder = SWMI.BitmapDecoder.Create(_stream, SWMI.BitmapCreateOptions.PreservePixelFormat, SWMI.BitmapCacheOption.OnDemand);
+                _frame = decoder.Frames[0];
+                _frame.Freeze();
+                Width = _frame.PixelWidth;
+                Height = _frame.PixelHeight;
+                SourceIsGrayscale = IsGrayscalePixelFormat(_frame.Format);
+                _tileCache = new Dictionary<string, Bitmap>(StringComparer.Ordinal);
+                _tileOrder = new LinkedList<string>();
+                _pendingTiles = new HashSet<string>(StringComparer.Ordinal);
+                _previewLevels = new List<PreviewLevel>();
+                InitializePreviewLevels();
+                CreateFastPreview();
+            }
+            catch
+            {
+                if (_previewLevels != null)
+                    foreach (PreviewLevel level in _previewLevels)
+                        if (level.Bitmap != null) level.Bitmap.Dispose();
+                _stream.Dispose();
+                throw;
+            }
         }
 
         // Owns a full-resolution 8-bit grayscale Mat. This keeps generated
@@ -872,6 +890,7 @@ namespace IntegratedImageProcessingApp.Controls
                 if (_stream != null)
                 {
                     _stream.Dispose();
+                    if (_inspectionFile != null) _inspectionFile.Release();
                 }
 
                 backingSource = _backingSource;

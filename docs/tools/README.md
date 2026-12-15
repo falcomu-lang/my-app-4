@@ -1,5 +1,9 @@
 # 文件產出與檢查
 
+## VisionAuto 離線操作分冊
+
+內容原稿為 `docs/VISIONAUTO_OPERATOR_GUIDE.md`。在有微軟正黑體及 ReportLab 的 Windows 環境，從專案根目錄執行 `python docs/tools/build_visionauto_guide.py`，即可重新產生 `docs/exports/VISIONAUTO_OPERATOR_GUIDE.pdf`。輸出包含可搜尋的繁體中文及章節書籤。更新時檢查命令路徑、頁面分隔與異常排查表。
+
 ## 單檔交接 HTML
 
 `docs/PROJECT_HANDOFF.html` 為獨立的五圖交接文件，圖表以 SVG 內嵌，可離線開啟、放大、匯出單圖與列印。只需轉交這個 HTML；原始碼與延伸文件連結則須保留專案相對目錄才能使用。
@@ -13,6 +17,14 @@ node docs/tools/build_handoff_html.js
 產出前核對原始碼與圖表內容，更新原稿中的 `verifiedDate`；程式基準自動取目前 Git HEAD。重新產出後，檢查桌面／手機版面、五張圖表、放大與 SVG 匯出，以及瀏覽器列印預覽。這份 HTML 的版本與核對日期獨立於下列 Word／PDF。
 
 ## Word 與 PDF
+
+若只更新全軟體操作手冊，從專案根目錄依序執行以下命令。2026-12-09 操作手冊 1.3 的 Word 和 PDF 使用這個流程，增加 SDK 路徑設定後共 34 頁。
+
+~~~powershell
+python -B -c "import sys; sys.path.insert(0,'docs/tools'); from build_documents import build; build('USER_MANUAL')"
+.\docs\tools\export_word_pdf.ps1 -DocumentStem USER_MANUAL
+python -B docs/tools/verify_documents.py --document USER_MANUAL
+~~~
 
 Markdown 是維護原稿，Word 與 PDF 是對外閱讀版本。程式基準改變或內容調整後，請同步產出，避免只改其中一個版本。
 

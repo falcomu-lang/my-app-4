@@ -50,6 +50,8 @@ namespace IntegratedImageProcessingApp.Services
         [DataMember(Order = 26)] public bool SupportsReliableResults { get; set; }
         [DataMember(Order = 27)] public int TargetStationId { get; set; }
         [DataMember(Order = 28)] public string CommandSignature { get; set; }
+        [DataMember(Order = 29)] public string ReceiptToken { get; set; }
+        [DataMember(Order = 30)] public bool SupportsResultReceipts { get; set; }
     }
 
     [DataContract]

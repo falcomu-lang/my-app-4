@@ -388,6 +388,7 @@ namespace IntegratedImageProcessingApp.Forms
 
         private void InvalidateObjectJudgementProcessingResults()
         {
+            if (DeferInspectionSettingsInvalidation("blocks", () => InvalidateObjectJudgementProcessingResults())) return;
             InvalidateObjectDefinitionResults();
             objectJudgementParameterApplyInProgress = false;
             activeObjectJudgementProcessingIndex = -1;
@@ -473,6 +474,7 @@ namespace IntegratedImageProcessingApp.Forms
 
         private void StartObjectJudgementGroupProcessing(string groupId)
         {
+            if (IsIndependentProcessingDuringInspection()) return;
             ObjectJudgementGroupSettings group = FindObjectJudgementGroup(groupId);
             if (group == null)
             {
@@ -573,7 +575,7 @@ namespace IntegratedImageProcessingApp.Forms
                 generation = objectJudgementMaskGeneration;
             }
 
-            Task.Run(delegate
+            _ = RunInspectionWorker(delegate
             {
                 Bitmap result = null;
                 try
@@ -582,7 +584,7 @@ namespace IntegratedImageProcessingApp.Forms
                     result = CreateObjectJudgementGroupImage(original, objectJudgements);
                     processingStopwatch.Stop();
                     long processingElapsedMilliseconds = processingStopwatch.ElapsedMilliseconds;
-                    BeginInvoke(new Action(delegate
+                    BeginInspectionWorkerCallback(new Action(delegate
                     {
                         if (!IsObjectJudgementGroupProcessingCurrent(groupId, generation))
                         {
@@ -623,7 +625,7 @@ namespace IntegratedImageProcessingApp.Forms
                 }
                 catch (Exception ex)
                 {
-                    BeginInvoke(new Action(delegate
+                    BeginInspectionWorkerCallback(new Action(delegate
                     {
                         if (IsObjectJudgementGroupProcessingCurrent(groupId, generation))
                         {
@@ -645,6 +647,7 @@ namespace IntegratedImageProcessingApp.Forms
 
         private void StartObjectJudgementProcessing(int objectIndex, int processingIndex)
         {
+            if (IsIndependentProcessingDuringInspection()) return;
             if (objectIndex < 0 || objectIndex >= systemParameters.ObjectJudgements.Count)
             {
                 return;
@@ -733,7 +736,7 @@ namespace IntegratedImageProcessingApp.Forms
                 generation = objectJudgementMaskGeneration;
             }
 
-            Task.Run(delegate
+            _ = RunInspectionWorker(delegate
             {
                 Bitmap result = null;
                 Bitmap resultForUi = null;
@@ -745,7 +748,7 @@ namespace IntegratedImageProcessingApp.Forms
                     long processingElapsedMilliseconds = processingStopwatch.ElapsedMilliseconds;
                     resultForUi = result;
                     result = null;
-                    BeginInvoke(new Action(delegate
+                    BeginInspectionWorkerCallback(new Action(delegate
                     {
                         Bitmap callbackResult = resultForUi;
                         resultForUi = null;
@@ -806,7 +809,7 @@ namespace IntegratedImageProcessingApp.Forms
                         resultForUi.Dispose();
                         resultForUi = null;
                     }
-                    BeginInvoke(new Action(delegate
+                    BeginInspectionWorkerCallback(new Action(delegate
                     {
                         if (IsObjectJudgementProcessingCurrent(objectJudgement.Id, generation))
                         {
@@ -954,7 +957,7 @@ namespace IntegratedImageProcessingApp.Forms
             }
 
             LargeImageSource sourceReference = originalSource.AddReference();
-            Task.Run(delegate
+            _ = RunInspectionWorker(delegate
             {
                 Cv.Mat result = null;
                 try
@@ -977,7 +980,7 @@ namespace IntegratedImageProcessingApp.Forms
 
                         Cv.Mat completed = result;
                         result = null;
-                        BeginInvoke(new Action(delegate
+                        BeginInspectionWorkerCallback(new Action(delegate
                         {
                             if (!IsObjectJudgementGroupProcessingCurrent(groupId, generation))
                             {
@@ -1036,7 +1039,7 @@ namespace IntegratedImageProcessingApp.Forms
                         result.Dispose();
                     }
 
-                    BeginInvoke(new Action(delegate
+                    BeginInspectionWorkerCallback(new Action(delegate
                     {
                         lock (objectJudgementMaskLock)
                         {
@@ -1157,7 +1160,7 @@ namespace IntegratedImageProcessingApp.Forms
             }
 
             LargeImageSource sourceReference = originalSource.AddReference();
-            Task.Run(delegate
+            _ = RunInspectionWorker(delegate
             {
                 Cv.Mat result = null;
                 try
@@ -1186,7 +1189,7 @@ namespace IntegratedImageProcessingApp.Forms
 
                         Cv.Mat completed = result;
                         result = null;
-                        BeginInvoke(new Action(delegate
+                        BeginInspectionWorkerCallback(new Action(delegate
                         {
                             if (!IsObjectJudgementProcessingCurrent(objectJudgement.Id, generation))
                             {
@@ -1244,7 +1247,7 @@ namespace IntegratedImageProcessingApp.Forms
                         result.Dispose();
                     }
 
-                    BeginInvoke(new Action(delegate
+                    BeginInspectionWorkerCallback(new Action(delegate
                     {
                         lock (objectJudgementMaskLock)
                         {

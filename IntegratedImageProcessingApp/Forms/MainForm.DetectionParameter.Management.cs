@@ -587,7 +587,8 @@ namespace IntegratedImageProcessingApp.Forms
             SystemParameterSettings importedSettings,
             string importedParameterId)
         {
-            CancelDetectionRecipeBoundOperations();
+            if (!isDetectionRecipeTransitionInProgress)
+                throw new InvalidOperationException("套用參數前必須先等待舊檢測工作結束。");
             ClearObjectDetectionResultReviewResults();
             isImportingDetectionParameterSettings = true;
             try
@@ -759,6 +760,10 @@ namespace IntegratedImageProcessingApp.Forms
         private void CancelDetectionRecipeBoundOperations()
         {
             Interlocked.Increment(ref detectionRecipeGeneration);
+            // Invalidate old source requests without disposing anything they still own.
+            lock (objectDefinitionResultLock) { objectDefinitionResultGeneration++; }
+            Interlocked.Increment(ref objectJudgementMaskGeneration);
+            Interlocked.Increment(ref preprocessedImageGeneration);
             var replacement = new CancellationTokenSource();
             CancellationTokenSource previousCancellation =
                 Interlocked.Exchange(ref detectionRecipeCancellationTokenSource, replacement);

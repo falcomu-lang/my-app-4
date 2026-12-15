@@ -116,6 +116,18 @@ namespace IntegratedImageProcessingApp.Services
             }
         }
 
+        internal Cv.Mat TakeFullGray(LargeImageSource source)
+        {
+            lock (syncRoot)
+            {
+                if (source == null || !ReferenceEquals(source, fullGraySource)) return null;
+                Cv.Mat retained = fullGray;
+                fullGray = null;
+                fullGraySource = null;
+                return retained;
+            }
+        }
+
         internal void Clear()
         {
             lock (syncRoot)
@@ -130,6 +142,23 @@ namespace IntegratedImageProcessingApp.Services
                 roiGraySource = null;
                 roiGrayBounds = Rectangle.Empty;
                 roiGray = null;
+            }
+        }
+
+        internal void InstallPreparedFullGray(LargeImageSource source, ref Cv.Mat prepared)
+        {
+            if (source == null || !IsUsable(prepared) || prepared.Type() != Cv.MatType.CV_8UC1 ||
+                prepared.Width != source.Width || prepared.Height != source.Height)
+                throw new ArgumentException("準備的灰階影像與來源尺寸不符。");
+            lock (syncRoot)
+            {
+                if (fullGray != null) fullGray.Dispose();
+                fullGray = prepared;
+                prepared = null;
+                fullGraySource = source;
+                roiGraySource = null;
+                roiGray = null;
+                roiGrayBounds = Rectangle.Empty;
             }
         }
 

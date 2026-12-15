@@ -31,61 +31,19 @@ namespace IntegratedImageProcessingApp.Forms
         private bool isApplyingMainFormRole;
         private List<object> functionMenuItemsBeforeRestrictedRole;
         private string functionMenuSelectionBeforeRestrictedRole;
-        private MainFormRole? startupRoleRequiresAuthentication;
 
         private void InitializeMainFormRoleSwitcher()
         {
             functionMenuItemsBeforeRestrictedRole = functionListBox.Items
                 .Cast<object>().ToList();
-            MainFormRole persistedRole = ParseMainFormRole(
+            selectedMainFormRole = ParseMainFormRole(
                 cameraDeviceSettings == null ? null : cameraDeviceSettings.LastSelectedRole);
-            selectedMainFormRole = MainFormRole.Operator;
             roleSelectorComboBox.SelectedIndex = (int)selectedMainFormRole;
             roleSelectorComboBox.SelectedIndexChanged += RoleSelectorComboBox_SelectedIndexChanged;
             applyRoleButton.Click += ApplyRoleButton_Click;
             UpdateCurrentRoleLabel();
             UpdateRoleApplyButtonState();
             ApplyMainFormRoleMenu(selectedMainFormRole);
-            int overviewIndex = functionListBox.Items.IndexOf(InspectionOverviewMenuText);
-            if (overviewIndex >= 0)
-            {
-                functionListBox.SelectedIndex = overviewIndex;
-            }
-            if (persistedRole != MainFormRole.Operator)
-            {
-                startupRoleRequiresAuthentication = persistedRole;
-                Shown += MainForm_AuthenticatePersistedRole;
-            }
-        }
-
-        private void MainForm_AuthenticatePersistedRole(object sender, EventArgs e)
-        {
-            Shown -= MainForm_AuthenticatePersistedRole;
-            if (!startupRoleRequiresAuthentication.HasValue || IsDisposed) return;
-
-            MainFormRole requestedRole = startupRoleRequiresAuthentication.Value;
-            startupRoleRequiresAuthentication = null;
-            string enteredPassword;
-            if (!ShowRolePasswordDialog(requestedRole, out enteredPassword))
-            {
-                PersistMainFormRoleSelection();
-                return;
-            }
-
-            string configuredPassword = ReadRolePassword(requestedRole);
-            if (!string.Equals(enteredPassword, configuredPassword, StringComparison.Ordinal))
-            {
-                MessageBox.Show(
-                    this,
-                    "密碼錯誤，程式將以操作員角色啟動。",
-                    "角色驗證",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Warning);
-                PersistMainFormRoleSelection();
-                return;
-            }
-
-            SetMainFormRole(requestedRole);
         }
 
         private void RoleSelectorComboBox_SelectedIndexChanged(object sender, EventArgs e)
@@ -692,10 +650,11 @@ namespace IntegratedImageProcessingApp.Forms
                     : LoadImageMenuText;
             functionListBox.SelectedIndex = functionListBox.Items.IndexOf(firstPage);
             statusLabel.Text = "介面框架準備就緒";
+            StartHistoryRecovery();
             BeginInvoke(new Action(async () => await RestoreSystemParametersAsync()));
         }
 
-        private void FunctionListBox_SelectedIndexChanged(object sender, EventArgs e)
+        private async void FunctionListBox_SelectedIndexChanged(object sender, EventArgs e)
         {
             if (isApplyingMainFormRole ||
                 isUpdatingFunctionListText ||
@@ -733,7 +692,19 @@ namespace IntegratedImageProcessingApp.Forms
             if (isInspectionHistoryRerunActive &&
                 selectedFunction != ObjectDetectionResultReviewMenuText)
             {
-                RestoreInspectionHistoryRerunContext();
+                if (isDetectionRecipeTransitionInProgress) return;
+                try
+                {
+                    using (await EnterDetectionRecipeTransitionAsync("還原歷史重跑前的影像"))
+                        RestoreInspectionHistoryRerunContext();
+                    selectedFunction = functionListBox.SelectedItem as string;
+                }
+                catch (Exception error)
+                {
+                    functionListBox.SelectedItem = ObjectDetectionResultReviewMenuText;
+                    SetCameraInspectionStatus("尚未離開歷史重跑：" + error.Message);
+                    return;
+                }
             }
 
             object selectedTarget = GetFunctionListNavigationTarget(

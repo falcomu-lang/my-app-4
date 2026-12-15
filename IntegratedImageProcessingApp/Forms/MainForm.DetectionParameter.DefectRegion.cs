@@ -875,6 +875,7 @@ namespace IntegratedImageProcessingApp.Forms
             ObjectDetectionParameterSettings parameter,
             string roiGroupId)
         {
+            if (DeferInspectionSettingsInvalidation("roi-group:" + (parameter == null ? "" : parameter.Id) + ":" + roiGroupId, () => InvalidateObjectDetectionDefectRoiGroupResults(parameter, roiGroupId))) return;
             if (parameter == null || string.IsNullOrWhiteSpace(roiGroupId))
             {
                 return;
@@ -912,6 +913,7 @@ namespace IntegratedImageProcessingApp.Forms
         private void InvalidateObjectDetectionDefectRegionResults(
             ObjectDetectionParameterSettings parameter)
         {
+            if (DeferInspectionSettingsInvalidation("regions:" + (parameter == null ? "" : parameter.Id), () => InvalidateObjectDetectionDefectRegionResults(parameter))) return;
             if (parameter == null)
             {
                 return;

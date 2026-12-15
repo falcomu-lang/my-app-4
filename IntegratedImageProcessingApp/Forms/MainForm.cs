@@ -36,7 +36,7 @@ namespace IntegratedImageProcessingApp.Forms
         private System.Windows.Forms.Timer synchronizedImagePanTimer;
         private ImageDisplayControl pendingSynchronizedImagePanTarget;
         private readonly SystemParameterIniService systemParameterService;
-        private SystemParameterSettings systemParameters;
+        // Editable settings and execution-scoped lookup live in MainForm.ExecutionSnapshot.cs.
         private bool roiMenuExpanded;
         private string expandedRoiText;
         private int selectedRoiIndex = -1;
@@ -456,6 +456,13 @@ namespace IntegratedImageProcessingApp.Forms
             AddPreprocessedImageTabs();
             AddBlockProcessingImageTabs();
             leftOriginalDisplayControl = CreateImageDisplayControl(leftOriginalDisplayHostPanel, "左側 原圖");
+            leftOriginalDisplayControl.ImageOverlayPaint += delegate(object sender, ImageOverlayPaintEventArgs e)
+            {
+                var snapshot = objectDetectionResultReviewSnapshot;
+                if (isObjectDetectionResultReviewMode && !isObjectDetectionResultReviewRunning &&
+                    snapshot?.VisionResults != null && snapshot.ImageContentGeneration == imageContentGeneration)
+                    DrawVisionMarks(e, snapshot.VisionResults.Values);
+            };
             leftPreprocessedDisplayControl = CreateImageDisplayControl(leftPreprocessedDisplayHostPanel, "左側 前處理");
             leftProcessedDisplayControl = CreateImageDisplayControl(leftProcessedDisplayHostPanel, "左側 處理後");
             leftBlockProcessingDisplayControl = CreateImageDisplayControl(leftBlockProcessingDisplayHostPanel, "左側 區塊處理");
@@ -1123,6 +1130,7 @@ namespace IntegratedImageProcessingApp.Forms
 
         private void MarkProcessedImageDirty(bool clearCachedResults = true)
         {
+            if (DeferInspectionSettingsInvalidation("processed", () => MarkProcessedImageDirty(clearCachedResults))) return;
             // Capture the view that is actually on screen before processing
             // invalidates sources or replaces preview images. This keeps the
             // current zoom/pan stable even when processing starts from another
@@ -1492,6 +1500,7 @@ namespace IntegratedImageProcessingApp.Forms
 
         private void ClearLargeProcessedOverlayBitmapsOnly()
         {
+            Interlocked.Increment(ref largeProcessedOverlayGeneration);
             foreach (Bitmap overlay in largeProcessedOverlayCache.Values)
             {
                 overlay.Dispose();
@@ -1574,6 +1583,12 @@ namespace IntegratedImageProcessingApp.Forms
 
         private async Task UpdateVisibleProcessedImageIfNeededAsync()
         {
+            if (isDetectionRecipeTransitionInProgress) return;
+            await RunTrackedInspectionOperationAsync(UpdateVisibleProcessedImageTrackedAsync);
+        }
+
+        private async Task UpdateVisibleProcessedImageTrackedAsync()
+        {
             if (!imageProcessingExecutionRequested)
             {
                 explicitProcessedImageUpdateRequested = false;
@@ -1625,7 +1640,7 @@ namespace IntegratedImageProcessingApp.Forms
                 else
                 {
                     statusLabel.Text = "影像處理運算中...";
-                    processedImage = await Task.Run(() => CreateCurrentProcessedImage());
+                    processedImage = await RunInspectionWorker(() => CreateCurrentProcessedImage());
                     if (processedImage != null)
                     {
                         processedImageCache[cacheKey] = new Bitmap(processedImage);
@@ -2127,6 +2142,11 @@ namespace IntegratedImageProcessingApp.Forms
 
         private async Task RestoreSystemParametersAsync()
         {
+            await RunTrackedInspectionOperationAsync(RestoreSystemParametersCoreAsync);
+        }
+
+        private async Task RestoreSystemParametersCoreAsync()
+        {
             if (!string.IsNullOrWhiteSpace(systemParameters.LastImagePath) && File.Exists(systemParameters.LastImagePath))
             {
                 try
@@ -2196,7 +2216,7 @@ namespace IntegratedImageProcessingApp.Forms
             }
 
             statusLabel.Text = "正在產生ROI的影像準備";
-            Task.Run(
+            _ = RunInspectionWorker(
                 delegate
                 {
                     Stopwatch roiPreparationStopwatch = Stopwatch.StartNew();
@@ -2236,6 +2256,12 @@ namespace IntegratedImageProcessingApp.Forms
 
         private async Task PrepareProcessedPreviewFromSettingsAsync()
         {
+            if (isDetectionRecipeTransitionInProgress) return;
+            await RunTrackedInspectionOperationAsync(PrepareProcessedPreviewFromSettingsCoreAsync);
+        }
+
+        private async Task PrepareProcessedPreviewFromSettingsCoreAsync()
+        {
             int previewStepIndex = FindFirstPreviewableImageProcessingStepIndex();
             SyncLegacyRoiFromSelectedRoi();
             if (previewStepIndex < 0 || !systemParameters.RoiEnabled || !rightOriginalDisplayControl.HasImage)
@@ -2255,7 +2281,7 @@ namespace IntegratedImageProcessingApp.Forms
             }
 
             statusLabel.Text = "影像處理運算中...";
-            Bitmap processedImage = await Task.Run(() => CreateCurrentProcessedImage());
+            Bitmap processedImage = await RunInspectionWorker(() => CreateCurrentProcessedImage());
             if (processedImage == null)
             {
                 return;
@@ -2296,6 +2322,8 @@ namespace IntegratedImageProcessingApp.Forms
 
         private void SaveSystemParameters()
         {
+            // Run-local normalization must not overwrite the independently edited INI.
+            if (inspectionExecutionSettings.Value != null || isInspectionHistoryRerunActive) return;
             string activeImageIdentity = systemParameters.LastImagePath;
             if (!string.IsNullOrWhiteSpace(activeImageIdentity) &&
                 activeImageIdentity.StartsWith(
@@ -2339,27 +2367,34 @@ namespace IntegratedImageProcessingApp.Forms
                     return;
                 }
 
-                isLoadingImage = true;
                 string fileName = Path.GetFileName(dialog.FileName);
                 Size previousImageSize = leftOriginalDisplayControl.ImageSize;
+                IDisposable imageTransition = null;
+                PreparedOriginalImage prepared = null;
 
                 try
                 {
+                    int recipeGeneration = Interlocked.CompareExchange(ref detectionRecipeGeneration, 0, 0);
+                    CancellationToken preparationToken = detectionRecipeCancellationTokenSource.Token;
+                    isLoadingImage = true;
+                    statusLabel.Text = "正在準備圖片，原圖保持不變：" + fileName;
+                    prepared = await PrepareOriginalImageAsync(dialog.FileName, preparationToken);
+                    EnsureDetectionRecipeGenerationIsCurrent(recipeGeneration, preparationToken);
+                    imageTransition = await EnterDetectionRecipeTransitionAsync("切換圖片");
+                    CommitPreparedOriginalImage(prepared, detectionRecipeCancellationTokenSource.Token);
                     statusLabel.Text = "讀取圖片中：" + fileName;
                     leftImageTabControl.SelectedTab = leftOriginalTabPage;
                     rightImageTabControl.SelectedTab = rightOriginalTabPage;
-                    systemParameters.LastImagePath = dialog.FileName;
                     selectedImageProcessingStepIndex = -1;
                     selectedImageProcessingGroupId = null;
                     RebuildVisibleRoiItems();
-                    MarkPreprocessedImageDirty();
-
-                    await LoadImageIntoOriginalDisplaysAsync(dialog.FileName, CancellationToken.None);
                     SyncVisibleImageDisplaysFromLeft();
                     SaveSystemParameters();
 
                     Size loadedImageSize = leftOriginalDisplayControl.ImageSize;
                     statusLabel.Text = "已讀取圖片：" + fileName;
+                    if (!string.IsNullOrEmpty(prepared.PostCommitWarning))
+                        statusLabel.Text += "；後續處理警告：" + prepared.PostCommitWarning;
                     if (!previousImageSize.IsEmpty &&
                         !loadedImageSize.IsEmpty &&
                         previousImageSize != loadedImageSize)
@@ -2372,12 +2407,17 @@ namespace IntegratedImageProcessingApp.Forms
                             loadedImageSize.Height);
                     }
                 }
+                catch (OperationCanceledException)
+                {
+                    statusLabel.Text = "已取消換圖；未替換原圖與 ROI。";
+                }
                 catch (Exception ex)
                 {
-                    statusLabel.Text = "讀取圖片失敗";
+                    bool sourceCommitted = prepared != null && prepared.Committed;
+                    statusLabel.Text = sourceCommitted ? "圖片已載入，但後續操作未完成" : "讀取圖片失敗，原圖保留";
                     MessageBox.Show(
                         this,
-                        "讀取圖片失敗：" + ex.Message,
+                        (sourceCommitted ? "圖片已載入，但後續操作未完成：" : "讀取圖片失敗，原圖與設定保留：") + ex.Message,
                         "讀取圖片",
                         MessageBoxButtons.OK,
                         MessageBoxIcon.Error);
@@ -2385,116 +2425,10 @@ namespace IntegratedImageProcessingApp.Forms
                 finally
                 {
                     isLoadingImage = false;
+                    try { if (prepared != null) prepared.Dispose(); }
+                    finally { if (imageTransition != null) imageTransition.Dispose(); }
                 }
             }
-        }
-
-        private async Task LoadImageIntoOriginalDisplaysAsync(string filePath, CancellationToken cancellationToken)
-        {
-            Interlocked.Increment(ref imageSourceGeneration);
-            Interlocked.Increment(ref imageContentGeneration);
-            ClearObjectDetectionDefectCoreResults();
-            ClearObjectDetectionFlatFieldMaskOverlays();
-            ClearObjectDetectionFlatFieldCorrectionPreview();
-            Size imageSize = await Task.Run(() => LargeImageSource.ReadImageSize(filePath), cancellationToken);
-            // A processing Mat belongs to one source file only.  Keep the
-            // display controls tile-backed, but release the prior source Mat
-            // before a newly selected image becomes active.
-            ClearLargeRoiGrayCache();
-            long sourcePixels = (long)imageSize.Width * imageSize.Height;
-            if (sourcePixels > 50000000L)
-            {
-                var sharedSource = await Task.Run(
-                    () =>
-                    {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        return new LargeImageSource(filePath);
-                    },
-                    cancellationToken);
-                try
-                {
-                    leftOriginalDisplayControl.SetSharedLargeImageSource(sharedSource);
-                    rightOriginalDisplayControl.SetSharedLargeImageSource(sharedSource);
-                    leftPreprocessedDisplayControl.SetSharedLargeImageSource(sharedSource);
-                    rightPreprocessedDisplayControl.SetSharedLargeImageSource(sharedSource);
-                    leftBlockProcessingDisplayControl.SetSharedLargeImageSource(sharedSource);
-                    rightBlockProcessingDisplayControl.SetSharedLargeImageSource(sharedSource);
-                    leftObjectsDisplayControl.SetSharedLargeImageSource(sharedSource);
-                    rightObjectsDisplayControl.SetSharedLargeImageSource(sharedSource);
-                    statusLabel.Text = "已載入大圖共用切圖來源";
-
-                    // Warm the shared full-resolution grayscale OpenCV source
-                    // while the image is being loaded. Later preprocessing and
-                    // edge processing reuse this Mat instead of reading the
-                    // image file again on their first execution.
-                    LargeImageSource warmSource = sharedSource.AddReference();
-                    int warmGeneration = imageSourceGeneration;
-                    _ = Task.Run(
-                        delegate
-                        {
-                            try
-                            {
-                                if (warmGeneration == imageSourceGeneration)
-                                {
-                                    using (Cv.Mat ignored = GetOrCreateLargeRoiOpenCvGrayCache(
-                                        warmSource,
-                                        new Rectangle(0, 0, warmSource.Width, warmSource.Height)))
-                                    {
-                                    }
-                                }
-                            }
-                            catch (Exception ex)
-                            {
-                                Debug.WriteLine("OpenCV source warm-up failed: " + ex);
-                            }
-                            finally
-                            {
-                                warmSource.ReleaseReference();
-                            }
-                        });
-                }
-                finally
-                {
-                    sharedSource.ReleaseReference();
-                }
-
-                RefreshObjectDetectionFlatFieldDisplay();
-                RequestPreprocessedImageUpdate();
-
-                return;
-            }
-
-            Bitmap loadedBitmap = await Task.Run(
-                () =>
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    using (var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-                    using (var image = Image.FromStream(stream, false, false))
-                    {
-                        return new Bitmap(image);
-                    }
-                },
-                cancellationToken);
-            try
-            {
-                leftOriginalDisplayControl.SetDisplayImage(loadedBitmap, false);
-                rightOriginalDisplayControl.SetDisplayImage(new Bitmap(loadedBitmap), false);
-                leftPreprocessedDisplayControl.SetDisplayImage(new Bitmap(loadedBitmap), false);
-                rightPreprocessedDisplayControl.SetDisplayImage(new Bitmap(loadedBitmap), false);
-                leftBlockProcessingDisplayControl.SetDisplayImage(new Bitmap(loadedBitmap), false);
-                rightBlockProcessingDisplayControl.SetDisplayImage(new Bitmap(loadedBitmap), false);
-                leftObjectsDisplayControl.SetDisplayImage(new Bitmap(loadedBitmap), false);
-                rightObjectsDisplayControl.SetDisplayImage(new Bitmap(loadedBitmap), false);
-            }
-            finally
-            {
-                // SetDisplayImage takes ownership of the bitmap passed to it.
-                // The first bitmap is owned by the left control after the call.
-                loadedBitmap = null;
-            }
-
-            RefreshObjectDetectionFlatFieldDisplay();
-            RequestPreprocessedImageUpdate();
         }
 
         private void LoadMemoryImageIntoOriginalDisplays(LargeImageSource sharedSource)
@@ -2505,6 +2439,7 @@ namespace IntegratedImageProcessingApp.Forms
             }
 
             Interlocked.Increment(ref imageSourceGeneration);
+            if (activeInspectionFile != null) { activeInspectionFile.Release(); activeInspectionFile = null; }
             Interlocked.Increment(ref imageContentGeneration);
             ClearObjectDetectionDefectCoreResults();
             ClearObjectDetectionFlatFieldMaskOverlays();

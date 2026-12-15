@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
@@ -26,27 +27,41 @@ namespace IntegratedImageProcessingApp.Forms
 
         private double GetCameraXMillimetersPerPixel()
         {
-            double value = inspectionHistoryCalibrationOverride != null
+            double value = inspectionExecutionSettings.Value != null
+                ? inspectionExecutionSettings.Value.Device.XMillimetersPerPixel
+
+                : inspectionHistoryCalibrationOverride != null
                 ? inspectionHistoryCalibrationOverride.XMillimetersPerPixel
-                : (cameraDeviceSettings == null ? 1.0 : cameraDeviceSettings.XMillimetersPerPixel);
-            return value <= 0.0 || double.IsNaN(value) || double.IsInfinity(value)
-                ? 1.0
-                : value;
+                : (cameraDeviceSettings == null ? 0 : cameraDeviceSettings.XMillimetersPerPixel);
+            return CameraDeviceSettings.IsValidScale(value) ? value : 0;
         }
 
         private double GetCameraYMillimetersPerPixel()
         {
-            double value = inspectionHistoryCalibrationOverride != null
+            double value = inspectionExecutionSettings.Value != null
+                ? inspectionExecutionSettings.Value.Device.YMillimetersPerPixel
+
+                : inspectionHistoryCalibrationOverride != null
                 ? inspectionHistoryCalibrationOverride.YMillimetersPerPixel
-                : (cameraDeviceSettings == null ? 1.0 : cameraDeviceSettings.YMillimetersPerPixel);
-            return value <= 0.0 || double.IsNaN(value) || double.IsInfinity(value)
-                ? 1.0
-                : value;
+                : (cameraDeviceSettings == null ? 0 : cameraDeviceSettings.YMillimetersPerPixel);
+            return CameraDeviceSettings.IsValidScale(value) ? value : 0;
+        }
+
+        private static string GetMillimeterCalibrationError(double x, double y)
+        {
+            bool validX = CameraDeviceSettings.IsValidScale(x);
+            bool validY = CameraDeviceSettings.IsValidScale(y);
+            if (validX && validY) return null;
+            string axes = !validX && !validY ? "X、Y" : validX ? "Y" : "X";
+            return axes + " 軸的相機精度缺漏或無效，請至全域設定確認 mm/pixel。";
         }
 
         private bool IsCameraMillimeterConversionEnabled()
         {
-            return inspectionHistoryCalibrationOverride != null
+            return inspectionExecutionSettings.Value != null
+                ? inspectionExecutionSettings.Value.Device.MillimeterConversionEnabled
+
+                : inspectionHistoryCalibrationOverride != null
                 ? inspectionHistoryCalibrationOverride.MillimeterConversionEnabled
                 : cameraDeviceSettings != null && cameraDeviceSettings.MillimeterConversionEnabled;
         }
@@ -207,9 +222,9 @@ namespace IntegratedImageProcessingApp.Forms
             precisionLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
 
             NumericUpDown xPrecisionBox = CreateCameraPrecisionInput(
-                cameraDeviceSettings == null ? 1.0 : cameraDeviceSettings.XMillimetersPerPixel);
+                cameraDeviceSettings == null ? 0 : cameraDeviceSettings.XMillimetersPerPixel);
             NumericUpDown yPrecisionBox = CreateCameraPrecisionInput(
-                cameraDeviceSettings == null ? 1.0 : cameraDeviceSettings.YMillimetersPerPixel);
+                cameraDeviceSettings == null ? 0 : cameraDeviceSettings.YMillimetersPerPixel);
             var conversionEnabled = new CheckBox
             {
                 AutoSize = true,
@@ -344,7 +359,7 @@ namespace IntegratedImageProcessingApp.Forms
             var requireCommandAuthenticationCheckBox = new CheckBox
             {
                 AutoSize = true,
-                Text = "要求遠端命令驗證（與總控站點金鑰相同）",
+                Text = "要求命令／結果回執驗證（兩端金鑰相同）",
                 Checked = cameraDeviceSettings != null &&
                     cameraDeviceSettings.RequireAuthenticatedCommands,
                 Anchor = AnchorStyles.Left
@@ -594,6 +609,9 @@ namespace IntegratedImageProcessingApp.Forms
             processingResourcesLayout.Controls.Add(processingResourcesApplyButton, 1, 2);
             processingResourcesGroup.Controls.Add(processingResourcesLayout);
 
+            var visionAutoGroup = CreateVisionAutoSdkDirectoryGroup();
+            visionAutoGroup.Top = processingResourcesGroup.Bottom + 10;
+
             var pathLabel = new Label
             {
                 AutoSize = true,
@@ -609,6 +627,7 @@ namespace IntegratedImageProcessingApp.Forms
             container.Controls.Add(historyRecordGroup);
             container.Controls.Add(imageSpecificationGroup);
             container.Controls.Add(processingResourcesGroup);
+            container.Controls.Add(visionAutoGroup);
             container.Controls.Add(pathLabel);
             Action updateGroupWidth = delegate
             {
@@ -623,9 +642,11 @@ namespace IntegratedImageProcessingApp.Forms
                     historyRecordGroup.Width = groupWidth;
                     imageSpecificationGroup.Width = groupWidth;
                     processingResourcesGroup.Width = groupWidth;
+                    visionAutoGroup.Width = groupWidth;
                     historyRecordGroup.Left = groupWidth + 16;
                     imageSpecificationGroup.Left = groupWidth + 16;
                     processingResourcesGroup.Left = groupWidth + 16;
+                    visionAutoGroup.Left = groupWidth + 16;
                 }
                 pathLabel.Location = new Point(4,
                     Math.Max(stationIdentityGroup.Bottom, imageSpecificationGroup.Bottom) + 2);
@@ -639,6 +660,12 @@ namespace IntegratedImageProcessingApp.Forms
                 updated.XMillimetersPerPixel = Decimal.ToDouble(xPrecisionBox.Value);
                 updated.YMillimetersPerPixel = Decimal.ToDouble(yPrecisionBox.Value);
                 updated.MillimeterConversionEnabled = conversionEnabled.Checked;
+                string error = GetMillimeterCalibrationError(updated.XMillimetersPerPixel, updated.YMillimetersPerPixel);
+                if (updated.MillimeterConversionEnabled && error != null)
+                {
+                    MessageBox.Show(this, error, "全域設定", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
                 try
                 {
                     SaveCameraDeviceSettings(updated);
@@ -841,6 +868,59 @@ namespace IntegratedImageProcessingApp.Forms
                 }
             };
             return container;
+        }
+
+        private GroupBox CreateVisionAutoSdkDirectoryGroup()
+        {
+            var group = new GroupBox { Text = "VisionAuto SDK（參考 DLL 資料夾）", Width = 480, Height = 136, Padding = new Padding(10) };
+            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 3 };
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 84));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 32));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 32));
+            var folderBox = new TextBox { Dock = DockStyle.Fill, Text = cameraDeviceSettings?.VisionAutoSdkDirectory ?? string.Empty };
+            var browse = new Button { Text = "瀏覽…", Dock = DockStyle.Fill };
+            var apply = new Button { Text = "套用", Dock = DockStyle.Fill };
+            var hint = new Label { Dock = DockStyle.Fill, Text = "選擇含 VisionAuto.Sdk.dll 的完整 SDK 資料夾。留白使用環境變數或預設目錄。" };
+            layout.Controls.Add(folderBox, 0, 0);
+            layout.Controls.Add(browse, 1, 0);
+            layout.Controls.Add(hint, 0, 1);
+            layout.SetColumnSpan(hint, 2);
+            layout.Controls.Add(apply, 1, 2);
+            group.Controls.Add(layout);
+
+            browse.Click += delegate
+            {
+                using (var dialog = new FolderBrowserDialog { Description = "選取 VisionAuto SDK 的 DLL 資料夾", ShowNewFolderButton = false })
+                {
+                    if (Directory.Exists(folderBox.Text)) dialog.SelectedPath = folderBox.Text;
+                    if (dialog.ShowDialog(this) == DialogResult.OK) folderBox.Text = dialog.SelectedPath;
+                }
+            };
+            apply.Click += delegate
+            {
+                try
+                {
+                    string folder = folderBox.Text.Trim().Trim('"');
+                    if (folder.Length > 0)
+                    {
+                        folder = VisionAutoSession.ResolveSdkDirectory(folder);
+                        if (!File.Exists(Path.Combine(folder, "VisionAuto.Sdk.dll")))
+                            throw new FileNotFoundException("指定的資料夾中找不到 VisionAuto.Sdk.dll：" + folder);
+                    }
+                    var updated = CreateCameraDeviceSettingsCopy();
+                    updated.VisionAutoSdkDirectory = folder;
+                    SaveCameraDeviceSettings(updated);
+                    folderBox.Text = folder;
+                    statusLabel.Text = "已套用 VisionAuto SDK 資料夾。下次載入 Recipe 或檢測時生效。";
+                }
+                catch (Exception error)
+                {
+                    MessageBox.Show(this, error.Message, "VisionAuto SDK 資料夾", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+            };
+            return group;
         }
 
         private Control CreateConnectionControllerSettingsPanel()
@@ -1426,9 +1506,12 @@ namespace IntegratedImageProcessingApp.Forms
         {
             return new CameraDeviceSettings
             {
-                XMillimetersPerPixel = GetCameraXMillimetersPerPixel(),
-                YMillimetersPerPixel = GetCameraYMillimetersPerPixel(),
-                MillimeterConversionEnabled = IsCameraMillimeterConversionEnabled(),
+                XMillimetersPerPixel = cameraDeviceSettings == null ? 0 : cameraDeviceSettings.XMillimetersPerPixel,
+                YMillimetersPerPixel = cameraDeviceSettings == null ? 0 : cameraDeviceSettings.YMillimetersPerPixel,
+                InvalidXScaleText = cameraDeviceSettings?.InvalidXScaleText,
+                VisionAutoSdkDirectory = cameraDeviceSettings?.VisionAutoSdkDirectory ?? string.Empty,
+                InvalidYScaleText = cameraDeviceSettings?.InvalidYScaleText,
+                MillimeterConversionEnabled = cameraDeviceSettings != null && cameraDeviceSettings.MillimeterConversionEnabled,
                 ProgramName = cameraDeviceSettings == null
                     ? string.Empty
                     : cameraDeviceSettings.ProgramName,
@@ -1464,6 +1547,12 @@ namespace IntegratedImageProcessingApp.Forms
         private void SaveCameraDeviceSettings(CameraDeviceSettings settings)
         {
             cameraDeviceSettingsIniService.Save(settings);
+            if (!string.Equals(cameraDeviceSettings?.VisionAutoSdkDirectory, settings.VisionAutoSdkDirectory,
+                StringComparison.OrdinalIgnoreCase))
+            {
+                visionAutoSdkDirectoryGeneration++;
+                visionTrial = null;
+            }
             cameraDeviceSettings = settings;
             InspectionParallelism.Configure(settings.MaxProcessingWorkers);
             ConfigureInspectionTcpListener(settings);
@@ -1504,12 +1593,12 @@ namespace IntegratedImageProcessingApp.Forms
 
         private static NumericUpDown CreateCameraPrecisionInput(double value)
         {
-            decimal numericValue = (decimal)Math.Max(0.000001, Math.Min(1000.0, value));
+            decimal numericValue = CameraDeviceSettings.IsValidScale(value) ? (decimal)Math.Min(1000.0, value) : 0;
             return new NumericUpDown
             {
                 Dock = DockStyle.Left,
                 Width = 220,
-                Minimum = 0.000001m,
+                Minimum = 0m,
                 Maximum = 1000m,
                 DecimalPlaces = 6,
                 Increment = 0.000001m,

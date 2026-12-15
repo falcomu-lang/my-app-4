@@ -463,7 +463,8 @@ namespace IntegratedImageProcessingApp.Forms
                 RefreshObjectDetectionParameterQuantityStatus(parameter);
                 AppendObjectDetectionParameterQuantityToStatusLabel(definitionId);
                 RefreshObjectDetectionMeasurementDisplay();
-                if (!isDetectionRecipeAutoRunActive)
+                if (!isDetectionRecipeAutoRunActive && inspectionExecutionSettings.Value == null &&
+                    !isDetectionRecipeTransitionInProgress)
                 {
                     TryApplySavedObjectDetectionFlatFieldCalibration(parameter);
                 }

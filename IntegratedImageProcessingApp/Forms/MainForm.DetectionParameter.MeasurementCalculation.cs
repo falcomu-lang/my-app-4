@@ -406,6 +406,11 @@ namespace IntegratedImageProcessingApp.Forms
             bool allowParallelLineMeasurement = true)
         {
             statistics = null;
+            bool useMillimeters = IsCameraMillimeterConversionEnabled();
+            double xScale = GetCameraXMillimetersPerPixel();
+            double yScale = GetCameraYMillimetersPerPixel();
+            errorMessage = useMillimeters ? GetMillimeterCalibrationError(xScale, yScale) : null;
+            if (errorMessage != null) return false;
             errorMessage = string.Empty;
             if (selectedObject == null)
             {
@@ -440,8 +445,17 @@ namespace IntegratedImageProcessingApp.Forms
                 }
                 else
                 {
-                    if (original == null ||
-                        !TryGetObjectDetectionMeasurementMask(
+                    if (original == null)
+                    {
+                        errorMessage = "無法取得量測來源 MASK";
+                        return false;
+                    }
+
+                    // Object workers share this run's Bitmap. GDI+ also locks it for reads.
+                    // Each returned mask is owned by its worker and can be measured in parallel.
+                    lock (original)
+                    {
+                        if (!TryGetObjectDetectionMeasurementMask(
                             maskParameter,
                             selectedObject.Number,
                             objectBounds,
@@ -449,9 +463,10 @@ namespace IntegratedImageProcessingApp.Forms
                             original,
                             out mask,
                             rebuildMissingMaskSources))
-                    {
-                        errorMessage = "無法取得量測來源 MASK";
-                        return false;
+                        {
+                            errorMessage = "無法取得量測來源 MASK";
+                            return false;
+                        }
                     }
                 }
 
@@ -488,7 +503,6 @@ namespace IntegratedImageProcessingApp.Forms
                     var lengths = new double[lineCount];
                     var measuredLines = new ObjectDetectionImageLine[lineCount];
                     var measuredLineSegments = new List<ObjectDetectionImageLine>[lineCount];
-                    bool useMillimeters = IsObjectDetectionCameraPrecisionEnabled();
                     Action<int> measureLine = index =>
                     {
                         double ratio = lineCount == 1
@@ -511,8 +525,8 @@ namespace IntegratedImageProcessingApp.Forms
                             length = ConvertObjectDetectionPixelsToMillimeters(
                                 length,
                                 line,
-                                GetCameraXMillimetersPerPixel(),
-                                GetCameraYMillimetersPerPixel());
+                                xScale,
+                                yScale);
                         }
 
                         lengths[index] = length;
@@ -705,16 +719,6 @@ namespace IntegratedImageProcessingApp.Forms
                 line,
                 out measuredSegment,
                 out visibleSegments);
-        }
-
-        private bool IsObjectDetectionCameraPrecisionEnabled()
-        {
-            double xScale = GetCameraXMillimetersPerPixel();
-            double yScale = GetCameraYMillimetersPerPixel();
-            return IsCameraMillimeterConversionEnabled() &&
-                xScale > 0.0 && yScale > 0.0 &&
-                !double.IsNaN(xScale) && !double.IsNaN(yScale) &&
-                !double.IsInfinity(xScale) && !double.IsInfinity(yScale);
         }
 
         private static double ConvertObjectDetectionPixelsToMillimeters(

@@ -112,13 +112,18 @@ namespace IntegratedImageProcessingApp.Forms
 
         private async void RequestPreprocessedImageUpdateCore()
         {
+            if (isDetectionRecipeTransitionInProgress) return;
+            await RunTrackedInspectionOperationAsync(RequestPreprocessedImageUpdateTrackedAsync);
+        }
+
+        private async Task RequestPreprocessedImageUpdateTrackedAsync()
+        {
             if (!preprocessingExecutionRequested || isPreparingPreprocessedImage || !preprocessedImageDirty ||
                 !HasConfiguredImagePreprocessingSteps() || !HasActiveImageSource(systemParameters.LastImagePath)) return;
 
             isPreparingPreprocessedImage = true;
             int generation = preprocessedImageGeneration;
             int sourceGeneration = imageSourceGeneration;
-            string sourceFilePath = systemParameters.LastImagePath;
             try
             {
                 statusLabel.Text = "影像前處理運算中...使用 OpenCV";
@@ -128,7 +133,7 @@ namespace IntegratedImageProcessingApp.Forms
                     if (originalSource == null) return;
                     try
                     {
-                        PreprocessedImageResult preprocessingResult = await Task.Run(delegate
+                        PreprocessedImageResult preprocessingResult = await RunInspectionWorker(delegate
                         {
                             using (Cv.Mat source = GetOrCreateLargeRoiOpenCvGrayCache(originalSource,
                                 new Rectangle(0, 0, originalSource.Width, originalSource.Height)))
@@ -170,8 +175,15 @@ namespace IntegratedImageProcessingApp.Forms
                 }
                 else
                 {
-                    PreprocessedBitmapResult preprocessingResult = await Task.Run(
-                        () => CreateCurrentPreprocessedBitmap(sourceFilePath));
+                    if (activeInspectionFile == null) throw new InvalidOperationException("尚未載入原始圖片。");
+                    InspectionImageFile input = activeInspectionFile.Retain();
+                    PreprocessedBitmapResult preprocessingResult;
+                    try
+                    {
+                        preprocessingResult = await RunInspectionWorker(
+                            () => CreateCurrentPreprocessedBitmap(input.WorkingPath));
+                    }
+                    finally { input.Release(); }
                     Bitmap preprocessed = preprocessingResult.Image;
                     if (generation != preprocessedImageGeneration || sourceGeneration != imageSourceGeneration)
                     {
@@ -799,8 +811,9 @@ namespace IntegratedImageProcessingApp.Forms
             hasPreprocessedImageViewState = true;
         }
 
-        private void MarkPreprocessedImageDirty()
+        private void MarkPreprocessedImageDirty(bool updateDisplays = true)
         {
+            if (DeferInspectionSettingsInvalidation("preprocessing", () => MarkPreprocessedImageDirty(updateDisplays))) return;
             CapturePreprocessedImageViewState();
             preprocessedImageDirty = true;
             preprocessedImageGeneration++;
@@ -813,7 +826,7 @@ namespace IntegratedImageProcessingApp.Forms
             }
             MarkProcessedImageDirty();
             ClearLargeRelationSourceCache();
-            if (leftPreprocessedDisplayControl != null && rightPreprocessedDisplayControl != null)
+            if (updateDisplays && leftPreprocessedDisplayControl != null && rightPreprocessedDisplayControl != null)
             {
                 isSyncingImageView = true;
                 try
@@ -836,9 +849,12 @@ namespace IntegratedImageProcessingApp.Forms
                 latestPreprocessedImage.Dispose();
                 latestPreprocessedImage = null;
             }
-            RestorePreprocessedDisplaysToOriginalSource();
-            RestorePreprocessedImageViewState();
-            RequestPreprocessedImageUpdate();
+            if (updateDisplays)
+            {
+                RestorePreprocessedDisplaysToOriginalSource();
+                RestorePreprocessedImageViewState();
+                RequestPreprocessedImageUpdate();
+            }
         }
 
         private PreprocessedBitmapResult CreateCurrentPreprocessedBitmap(string sourceFilePath)

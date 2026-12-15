@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -156,6 +156,7 @@ namespace IntegratedImageProcessingApp.Forms
             ObjectDetectionParameterSettings parameter,
             bool resetPreview)
         {
+            if (DeferInspectionSettingsInvalidation("flatfield:" + (parameter == null ? "" : parameter.Id), () => InvalidateObjectDetectionFlatFieldCalibration(parameter, resetPreview))) return;
             Interlocked.Increment(ref objectDetectionFlatFieldCalibrationGeneration);
             objectDetectionFlatFieldRawProfile = null;
             objectDetectionFlatFieldSmoothedProfile = null;
@@ -185,6 +186,7 @@ namespace IntegratedImageProcessingApp.Forms
 
         private void ClearObjectDetectionFlatFieldCorrectionPreview()
         {
+            if (DeferInspectionSettingsInvalidation("flatfield-preview", () => ClearObjectDetectionFlatFieldCorrectionPreview())) return;
             Interlocked.Increment(ref objectDetectionFlatFieldCalibrationGeneration);
             bool wasCorrected = objectDetectionFlatFieldPreviewIsCorrected;
             objectDetectionFlatFieldPreviewIsCorrected = false;
@@ -472,6 +474,15 @@ namespace IntegratedImageProcessingApp.Forms
         }
 
         private async void RunObjectDetectionFlatFieldCalibration(
+            ObjectDetectionParameterSettings parameter, Label resultLabel, Label samplingLabel,
+            Panel profilePanel, Button runButton)
+        {
+            if (IsIndependentProcessingDuringInspection()) return;
+            await RunTrackedInspectionOperationAsync(() => RunObjectDetectionFlatFieldCalibrationCoreAsync(
+                parameter, resultLabel, samplingLabel, profilePanel, runButton));
+        }
+
+        private async Task RunObjectDetectionFlatFieldCalibrationCoreAsync(
             ObjectDetectionParameterSettings parameter,
             Label resultLabel,
             Label samplingLabel,
@@ -571,7 +582,7 @@ namespace IntegratedImageProcessingApp.Forms
             Stopwatch stopwatch = Stopwatch.StartNew();
             try
             {
-                result = await Task.Run(delegate
+                result = await RunInspectionWorker(delegate
                 {
                     return CalculateObjectDetectionFlatField(
                         largeSource,

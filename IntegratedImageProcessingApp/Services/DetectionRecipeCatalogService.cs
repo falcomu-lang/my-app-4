@@ -2,6 +2,10 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
 using IntegratedImageProcessingApp.Services;
@@ -43,6 +47,7 @@ namespace IntegratedImageProcessingApp.Services
         private readonly string recipeDirectory;
         private readonly string catalogPath;
         private readonly string catalogBackupPath;
+        private readonly string catalogMutexName;
 
         public DetectionRecipeCatalogService(string applicationRootDirectory)
         {
@@ -54,6 +59,11 @@ namespace IntegratedImageProcessingApp.Services
             recipeDirectory = Path.Combine(applicationRootDirectory, "recipe");
             catalogPath = Path.Combine(recipeDirectory, "parameterList.json");
             catalogBackupPath = catalogPath + ".bak";
+            using (var hash = SHA256.Create())
+            {
+                byte[] path = Encoding.UTF8.GetBytes(Path.GetFullPath(catalogPath).ToUpperInvariant());
+                catalogMutexName = "IntegratedImageProcessingApp.Recipe." + BitConverter.ToString(hash.ComputeHash(path));
+            }
         }
 
         public string RecipeDirectory
@@ -63,6 +73,30 @@ namespace IntegratedImageProcessingApp.Services
 
         public IList<DetectionRecipeCatalogEntry> LoadParameterList()
         {
+            using (new CatalogLock(catalogMutexName)) return ReadParameterList();
+        }
+
+        private sealed class CatalogLock : IDisposable
+        {
+            private readonly Mutex mutex;
+
+            internal CatalogLock(string name)
+            {
+                mutex = new Mutex(false, name);
+                try { mutex.WaitOne(); }
+                catch (AbandonedMutexException) { /* The next reader recovers interrupted updates. */ }
+                catch { mutex.Dispose(); throw; }
+            }
+
+            public void Dispose()
+            {
+                mutex.ReleaseMutex();
+                mutex.Dispose();
+            }
+        }
+
+        private IList<DetectionRecipeCatalogEntry> ReadParameterList(bool forUpdate = false)
+        {
             Directory.CreateDirectory(recipeDirectory);
             if (!File.Exists(catalogPath) && File.Exists(catalogBackupPath))
             {
@@ -70,6 +104,8 @@ namespace IntegratedImageProcessingApp.Services
             }
             if (!File.Exists(catalogPath))
             {
+                if (Directory.EnumerateFiles(recipeDirectory, "*.recipe-update").Any())
+                    throw new InvalidDataException("有待復原的 Recipe，但找不到參數清單。");
                 return new List<DetectionRecipeCatalogEntry>();
             }
 
@@ -99,6 +135,27 @@ namespace IntegratedImageProcessingApp.Services
                 throw new InvalidDataException("參數清單包含無效或重複的 Recipe 識別碼，未修改原清單。");
             }
 
+            foreach (string marker in Directory.EnumerateFiles(recipeDirectory, "*.recipe-update"))
+            {
+                string[] parts = Path.GetFileName(marker).Split('.');
+                long ticks;
+                if (parts.Length != 4 || !IsValidId(parts[0]) ||
+                    !long.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out ticks) ||
+                    ticks < 0 || ticks > DateTime.MaxValue.Ticks ||
+                    (parts[2] != "previous" && parts[2] != "absent"))
+                    throw new InvalidDataException("無法辨識 Recipe 更新復原檔：" + marker);
+                var entry = document.ParameterList.FirstOrDefault(item => item.Id == parts[0]);
+                if (entry == null) throw new InvalidDataException("復原中的 Recipe 已不在清單：" + parts[0]);
+                string revision = new DateTime(ticks, DateTimeKind.Utc).ToString("o", CultureInfo.InvariantCulture);
+                if (entry.UpdatedUtc == revision)
+                {
+                    // A later catalog change must not make an old committed marker look uncommitted.
+                    if (forUpdate) File.Delete(marker);
+                    else TryDeleteTemporaryFile(marker);
+                }
+                else
+                    RestoreRecipeUpdate(GetParameterFilePath(entry), marker, parts[2] == "previous");
+            }
             return document.ParameterList.ToList();
         }
 
@@ -106,6 +163,11 @@ namespace IntegratedImageProcessingApp.Services
             string sourceFilePath,
             string displayName,
             string description)
+        {
+            using (new CatalogLock(catalogMutexName)) return AddRecipeCore(sourceFilePath, displayName, description);
+        }
+
+        private DetectionRecipeCatalogEntry AddRecipeCore(string sourceFilePath, string displayName, string description)
         {
             if (string.IsNullOrWhiteSpace(sourceFilePath) || !File.Exists(sourceFilePath))
             {
@@ -117,7 +179,7 @@ namespace IntegratedImageProcessingApp.Services
             }
 
             ValidateParameterFile(sourceFilePath);
-            IList<DetectionRecipeCatalogEntry> entries = LoadParameterList();
+            IList<DetectionRecipeCatalogEntry> entries = ReadParameterList(true);
             if (entries.Any(item => string.Equals(
                 item.DisplayName,
                 displayName.Trim(),
@@ -183,6 +245,11 @@ namespace IntegratedImageProcessingApp.Services
 
         public void UpdateRecipeSettings(string id, SystemParameterSettings settings)
         {
+            using (new CatalogLock(catalogMutexName)) UpdateRecipeSettingsCore(id, settings);
+        }
+
+        private void UpdateRecipeSettingsCore(string id, SystemParameterSettings settings)
+        {
             if (!IsValidId(id))
             {
                 throw new InvalidDataException("要更新的 Recipe 識別碼無效。");
@@ -192,7 +259,7 @@ namespace IntegratedImageProcessingApp.Services
                 throw new ArgumentNullException("settings");
             }
 
-            IList<DetectionRecipeCatalogEntry> entries = LoadParameterList();
+            IList<DetectionRecipeCatalogEntry> entries = ReadParameterList(true);
             DetectionRecipeCatalogEntry entry = entries.FirstOrDefault(
                 item => string.Equals(item.Id, id, StringComparison.Ordinal));
             if (entry == null)
@@ -201,23 +268,38 @@ namespace IntegratedImageProcessingApp.Services
             }
 
             string parameterPath = GetParameterFilePath(entry);
-            string temporaryPath = parameterPath + ".update-" + Guid.NewGuid().ToString("N") + ".tmp";
+            string temporaryPath = Path.Combine(recipeDirectory, Guid.NewGuid().ToString("N") + ".tmp");
             try
             {
                 SaveRecipeSnapshot(temporaryPath, settings);
                 ValidateParameterFile(temporaryPath);
-                if (File.Exists(parameterPath))
+                DateTime now = DateTime.UtcNow;
+                if (entry.UpdatedUtc == now.ToString("o", CultureInfo.InvariantCulture)) now = now.AddTicks(1);
+                bool hadParameter = File.Exists(parameterPath);
+                string marker = Path.Combine(recipeDirectory, id + "." + now.Ticks.ToString(CultureInfo.InvariantCulture) +
+                    (hadParameter ? ".previous.recipe-update" : ".absent.recipe-update"));
+                if (hadParameter)
                 {
-                    File.Replace(temporaryPath, parameterPath, null);
+                    File.Replace(temporaryPath, parameterPath, marker);
                 }
                 else
                 {
-                    File.Move(temporaryPath, parameterPath);
+                    using (File.Open(marker, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
+                    try { File.Move(temporaryPath, parameterPath); }
+                    catch { TryDeleteTemporaryFile(marker); throw; }
                 }
 
-                entry.UpdatedUtc = DateTime.UtcNow.ToString(
-                    "o", System.Globalization.CultureInfo.InvariantCulture);
-                SaveParameterList(entries);
+                try
+                {
+                    entry.UpdatedUtc = now.ToString("o", CultureInfo.InvariantCulture);
+                    SaveParameterList(entries);
+                }
+                catch
+                {
+                    RestoreRecipeUpdate(parameterPath, marker, hadParameter);
+                    throw;
+                }
+                TryDeleteTemporaryFile(marker);
             }
             finally
             {
@@ -227,12 +309,17 @@ namespace IntegratedImageProcessingApp.Services
 
         public void UpdateMetadata(string id, string displayName, string description)
         {
+            using (new CatalogLock(catalogMutexName)) UpdateMetadataCore(id, displayName, description);
+        }
+
+        private void UpdateMetadataCore(string id, string displayName, string description)
+        {
             if (string.IsNullOrWhiteSpace(displayName))
             {
                 throw new ArgumentException("請輸入參數名稱。", "displayName");
             }
 
-            IList<DetectionRecipeCatalogEntry> entries = LoadParameterList();
+            IList<DetectionRecipeCatalogEntry> entries = ReadParameterList(true);
             DetectionRecipeCatalogEntry entry = entries.FirstOrDefault(
                 item => string.Equals(item.Id, id, StringComparison.Ordinal));
             if (entry == null)
@@ -253,12 +340,17 @@ namespace IntegratedImageProcessingApp.Services
 
         public void SaveParameterOrder(IEnumerable<string> orderedRecipeIds)
         {
+            using (new CatalogLock(catalogMutexName)) SaveParameterOrderCore(orderedRecipeIds);
+        }
+
+        private void SaveParameterOrderCore(IEnumerable<string> orderedRecipeIds)
+        {
             if (orderedRecipeIds == null)
             {
                 throw new ArgumentNullException("orderedRecipeIds");
             }
 
-            IList<DetectionRecipeCatalogEntry> entries = LoadParameterList();
+            IList<DetectionRecipeCatalogEntry> entries = ReadParameterList(true);
             List<string> ids = orderedRecipeIds.ToList();
             if (ids.Count != entries.Count ||
                 ids.Distinct(StringComparer.Ordinal).Count() != entries.Count ||
@@ -275,6 +367,11 @@ namespace IntegratedImageProcessingApp.Services
 
         public void DeleteRecipe(string id, IEnumerable<string> inUseRecipeIds)
         {
+            using (new CatalogLock(catalogMutexName)) DeleteRecipeCore(id, inUseRecipeIds);
+        }
+
+        private void DeleteRecipeCore(string id, IEnumerable<string> inUseRecipeIds)
+        {
             if (!IsValidId(id))
             {
                 throw new InvalidDataException("要刪除的參數識別碼無效。");
@@ -285,7 +382,7 @@ namespace IntegratedImageProcessingApp.Services
                 throw new InvalidOperationException("此參數目前正在使用，無法刪除。請先套用其他檢測參數。");
             }
 
-            IList<DetectionRecipeCatalogEntry> entries = LoadParameterList();
+            IList<DetectionRecipeCatalogEntry> entries = ReadParameterList(true);
             DetectionRecipeCatalogEntry entry = entries.FirstOrDefault(
                 item => string.Equals(item.Id, id, StringComparison.Ordinal));
             if (entry == null)
@@ -327,12 +424,17 @@ namespace IntegratedImageProcessingApp.Services
         public IList<DetectionRecipeCatalogEntry> FindRecipesMatchingSettings(
             SystemParameterSettings activeSettings)
         {
+            using (new CatalogLock(catalogMutexName)) return FindMatchingSettingsCore(activeSettings);
+        }
+
+        private IList<DetectionRecipeCatalogEntry> FindMatchingSettingsCore(SystemParameterSettings activeSettings)
+        {
             if (activeSettings == null)
             {
                 return new List<DetectionRecipeCatalogEntry>();
             }
 
-            IList<DetectionRecipeCatalogEntry> entries = LoadParameterList();
+            IList<DetectionRecipeCatalogEntry> entries = ReadParameterList();
             string activeTemporaryPath = Path.Combine(
                 Path.GetTempPath(), "active-recipe-" + Guid.NewGuid().ToString("N") + ".ini");
             string candidateTemporaryPath = Path.Combine(
@@ -389,6 +491,17 @@ namespace IntegratedImageProcessingApp.Services
             return GetParameterFilePath(entry.Id);
         }
 
+        public SystemParameterSettings LoadRecipeSettings(DetectionRecipeCatalogEntry entry)
+        {
+            using (new CatalogLock(catalogMutexName))
+            {
+                string path = GetParameterFilePath(entry);
+                if (!ReadParameterList().Any(item => item.Id == entry.Id) || !File.Exists(path))
+                    throw new FileNotFoundException("找不到清單中指定的 Recipe。", path);
+                return new SystemParameterIniService(path).Load();
+            }
+        }
+
         public bool ParameterFileExists(DetectionRecipeCatalogEntry entry)
         {
             return entry != null && IsValidId(entry.Id) && File.Exists(GetParameterFilePath(entry.Id));
@@ -414,7 +527,7 @@ namespace IntegratedImageProcessingApp.Services
                 using (FileStream stream = new FileStream(temporaryPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 {
                     serializer.WriteObject(stream, document);
-                    stream.Flush();
+                    stream.Flush(true);
                 }
 
                 if (!File.Exists(catalogPath))
@@ -423,29 +536,26 @@ namespace IntegratedImageProcessingApp.Services
                     return;
                 }
 
-                if (File.Exists(catalogBackupPath)) File.Delete(catalogBackupPath);
-                File.Move(catalogPath, catalogBackupPath);
-                try
-                {
-                    File.Move(temporaryPath, catalogPath);
-                }
-                catch
-                {
-                    if (!File.Exists(catalogPath) && File.Exists(catalogBackupPath))
-                    {
-                        File.Move(catalogBackupPath, catalogPath);
-                    }
-                    throw;
-                }
-
-                try { File.Delete(catalogBackupPath); }
-                catch (IOException) { }
-                catch (UnauthorizedAccessException) { }
+                File.Replace(temporaryPath, catalogPath, null);
+                TryDeleteTemporaryFile(catalogBackupPath);
             }
             finally
             {
-                if (File.Exists(temporaryPath)) File.Delete(temporaryPath);
+                TryDeleteTemporaryFile(temporaryPath);
             }
+        }
+
+        private static void RestoreRecipeUpdate(string parameterPath, string marker, bool hadParameter)
+        {
+            if (!hadParameter)
+            {
+                File.Delete(parameterPath);
+                File.Delete(marker);
+            }
+            else if (File.Exists(parameterPath))
+                File.Replace(marker, parameterPath, null);
+            else
+                File.Move(marker, parameterPath);
         }
 
         private static void ValidateParameterFile(string filePath)

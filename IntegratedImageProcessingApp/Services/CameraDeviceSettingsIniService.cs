@@ -9,8 +9,6 @@ namespace IntegratedImageProcessingApp.Services
     {
         public CameraDeviceSettings()
         {
-            XMillimetersPerPixel = 1.0;
-            YMillimetersPerPixel = 1.0;
             MillimeterConversionEnabled = false;
             ProgramName = string.Empty;
             SoftwareId = 1;
@@ -18,6 +16,7 @@ namespace IntegratedImageProcessingApp.Services
             ListenPort = 5000;
             AllowConnections = false;
             MaxProcessingWorkers = 0;
+            VisionAutoSdkDirectory = string.Empty;
             RequireAuthenticatedCommands = false;
             RemoteCommandSecret = string.Empty;
             RecordResultReviewRuns = false;
@@ -30,6 +29,14 @@ namespace IntegratedImageProcessingApp.Services
         public double XMillimetersPerPixel { get; set; }
 
         public double YMillimetersPerPixel { get; set; }
+
+        internal string InvalidXScaleText { get; set; }
+        internal string InvalidYScaleText { get; set; }
+
+        internal static bool IsValidScale(double value)
+        {
+            return value > 0 && !double.IsInfinity(value);
+        }
 
         public bool MillimeterConversionEnabled { get; set; }
 
@@ -44,6 +51,8 @@ namespace IntegratedImageProcessingApp.Services
         public bool AllowConnections { get; set; }
 
         public int MaxProcessingWorkers { get; set; }
+
+        public string VisionAutoSdkDirectory { get; set; }
 
         public bool RequireAuthenticatedCommands { get; set; }
 
@@ -135,12 +144,14 @@ namespace IntegratedImageProcessingApp.Services
                 else if (inCameraSection && string.Equals(
                     key, "XMillimetersPerPixel", StringComparison.OrdinalIgnoreCase))
                 {
-                    settings.XMillimetersPerPixel = ParsePositiveScale(value, settings.XMillimetersPerPixel);
+                    settings.XMillimetersPerPixel = ParsePositiveScale(value);
+                    settings.InvalidXScaleText = settings.XMillimetersPerPixel == 0 ? value : null;
                 }
                 else if (inCameraSection && string.Equals(
                     key, "YMillimetersPerPixel", StringComparison.OrdinalIgnoreCase))
                 {
-                    settings.YMillimetersPerPixel = ParsePositiveScale(value, settings.YMillimetersPerPixel);
+                    settings.YMillimetersPerPixel = ParsePositiveScale(value);
+                    settings.InvalidYScaleText = settings.YMillimetersPerPixel == 0 ? value : null;
                 }
                 else if (inCameraSection && string.Equals(
                     key, "MillimeterConversionEnabled", StringComparison.OrdinalIgnoreCase))
@@ -176,6 +187,10 @@ namespace IntegratedImageProcessingApp.Services
                     key, "MaxProcessingWorkers", StringComparison.OrdinalIgnoreCase))
                 {
                     settings.MaxProcessingWorkers = ParseIntegerInRange(value, 0, 0, 32);
+                }
+                else if (inProcessingSection && string.Equals(key, "VisionAutoSdkDirectory", StringComparison.OrdinalIgnoreCase))
+                {
+                    settings.VisionAutoSdkDirectory = value;
                 }
                 else if (inHistorySection && string.Equals(
                     key, "RecordResultReviewRuns", StringComparison.OrdinalIgnoreCase))
@@ -225,10 +240,8 @@ namespace IntegratedImageProcessingApp.Services
             content.Append("ProgramName=").AppendLine((settings.ProgramName ?? string.Empty).Trim());
             content.Append("SoftwareId=").AppendLine(ClampSoftwareId(settings.SoftwareId).ToString(CultureInfo.InvariantCulture));
             content.AppendLine("[Camera]");
-            content.Append("XMillimetersPerPixel=")
-                .AppendLine(settings.XMillimetersPerPixel.ToString("R", CultureInfo.InvariantCulture));
-            content.Append("YMillimetersPerPixel=")
-                .AppendLine(settings.YMillimetersPerPixel.ToString("R", CultureInfo.InvariantCulture));
+            AppendScale(content, "XMillimetersPerPixel", settings.XMillimetersPerPixel, settings.InvalidXScaleText);
+            AppendScale(content, "YMillimetersPerPixel", settings.YMillimetersPerPixel, settings.InvalidYScaleText);
             content.Append("MillimeterConversionEnabled=")
                 .AppendLine(settings.MillimeterConversionEnabled ? "true" : "false");
             content.AppendLine("[Network]");
@@ -241,6 +254,7 @@ namespace IntegratedImageProcessingApp.Services
                 .AppendLine(settings.RequireAuthenticatedCommands ? "true" : "false");
             content.Append("RemoteCommandSecret=").AppendLine(settings.RemoteCommandSecret ?? string.Empty);
             content.AppendLine("[Processing]");
+            content.Append("VisionAutoSdkDirectory=").AppendLine(settings.VisionAutoSdkDirectory ?? string.Empty);
             content.Append("MaxProcessingWorkers=").AppendLine(
                 Math.Max(0, Math.Min(32, settings.MaxProcessingWorkers)).ToString(CultureInfo.InvariantCulture));
             content.AppendLine("[History]");
@@ -285,13 +299,20 @@ namespace IntegratedImageProcessingApp.Services
             }
         }
 
-        private static double ParsePositiveScale(string value, double fallback)
+        private static void AppendScale(StringBuilder content, string key, double value, string invalidText)
+        {
+            string text = CameraDeviceSettings.IsValidScale(value)
+                ? value.ToString("R", CultureInfo.InvariantCulture) : invalidText;
+            if (text != null) content.Append(key).Append('=').AppendLine(text);
+        }
+
+        private static double ParsePositiveScale(string value)
         {
             double parsed;
             return double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out parsed) &&
-                parsed > 0.0 && !double.IsNaN(parsed) && !double.IsInfinity(parsed)
+                CameraDeviceSettings.IsValidScale(parsed)
                 ? parsed
-                : fallback;
+                : 0;
         }
 
         private static int ParseSoftwareId(string value, int fallback)

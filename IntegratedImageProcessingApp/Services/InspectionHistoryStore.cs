@@ -21,6 +21,10 @@ namespace IntegratedImageProcessingApp.Services
         [DataMember(Order = 4)] public string Condition { get; set; }
         [DataMember(Order = 5)] public string Result { get; set; }
         [DataMember(Order = 6)] public string Description { get; set; }
+        [DataMember(Order = 7)] public double? Minimum { get; set; }
+        [DataMember(Order = 8)] public double? Average { get; set; }
+        [DataMember(Order = 9)] public double? Maximum { get; set; }
+        [DataMember(Order = 10)] public string Unit { get; set; }
     }
 
     [DataContract]
@@ -49,6 +53,8 @@ namespace IntegratedImageProcessingApp.Services
         [DataMember(Order = 4)] public int SoftwareId { get; set; }
         [DataMember(Order = 5)] public string ProgramName { get; set; }
         [DataMember(Order = 6)] public string ApplicationVersion { get; set; }
+        [DataMember(Order = 7)] public string ImageSaveState { get; set; }
+        [DataMember(Order = 8)] public string RunId { get; set; }
     }
 
     [DataContract]
@@ -85,6 +91,13 @@ namespace IntegratedImageProcessingApp.Services
         [DataMember(Order = 24)] public List<InspectionHistoryObjectRecord> Objects { get; set; }
         [DataMember(Order = 25)] public string ParameterId { get; set; }
         [DataMember(Order = 26)] public InspectionHistoryExecutionSnapshot ExecutionSnapshot { get; set; }
+
+        internal InspectionHistoryBatchRecord CopySummary()
+        {
+            var summary = (InspectionHistoryBatchRecord)MemberwiseClone();
+            summary.Objects = null;
+            return summary;
+        }
     }
 
     /// <summary>
@@ -94,15 +107,20 @@ namespace IntegratedImageProcessingApp.Services
     public sealed class InspectionHistoryStore
     {
         private const string SqliteLibrary = "winsqlite3.dll";
+        private const int HistorySchemaVersion = 1;
         private readonly string applicationRoot;
         private readonly string historyDirectory;
         private readonly string snapshotDirectory;
+        private readonly object batchSaveSync = new object();
+        private readonly string pendingBatchDirectory;
+        internal const string AwaitingCameraArchive = "PendingCameraArchive";
 
         public InspectionHistoryStore(string applicationRootDirectory)
         {
             applicationRoot = Path.GetFullPath(applicationRootDirectory ?? AppDomain.CurrentDomain.BaseDirectory);
             historyDirectory = Path.Combine(applicationRoot, "history");
             snapshotDirectory = Path.Combine(historyDirectory, "recipe-snapshots");
+            pendingBatchDirectory = Path.Combine(historyDirectory, "pending");
         }
 
         public string SaveRecipeSnapshot(SystemParameterSettings settings)
@@ -124,7 +142,14 @@ namespace IntegratedImageProcessingApp.Services
                     hash = BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-", string.Empty).ToLowerInvariant();
                 }
                 string target = Path.Combine(snapshotDirectory, hash + ".ini");
-                if (!File.Exists(target)) File.WriteAllBytes(target, bytes);
+                if (!File.Exists(target) || !File.ReadAllBytes(target).SequenceEqual(bytes))
+                {
+                    try { AtomicFileWriter.Write(target, writer => writer.Write(Encoding.UTF8.GetString(bytes))); }
+                    catch (IOException)
+                    {
+                        if (!File.Exists(target) || !File.ReadAllBytes(target).SequenceEqual(bytes)) throw;
+                    }
+                }
                 return MakeRelativePath(applicationRoot, target);
             }
             finally
@@ -147,7 +172,128 @@ namespace IntegratedImageProcessingApp.Services
             return MakeRelativePath(applicationRoot, Path.GetFullPath(absolutePath));
         }
 
+        private string GetPendingBatchPath(string batchId)
+        {
+            using (var sha = SHA256.Create())
+                return Path.Combine(pendingBatchDirectory, BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(batchId)))
+                    .Replace("-", string.Empty).ToLowerInvariant() + ".json");
+        }
+
         public void SaveBatch(InspectionHistoryBatchRecord record)
+        {
+            lock (batchSaveSync)
+            {
+                WritePendingBatch(record);
+                CommitPendingBatch(record);
+            }
+        }
+
+        internal void WritePendingBatch(InspectionHistoryBatchRecord record)
+        {
+            if (record == null) throw new ArgumentNullException("record");
+            if (string.IsNullOrWhiteSpace(record.BatchId)) record.BatchId = Guid.NewGuid().ToString("N");
+            if (record.InspectedAt == DateTime.MinValue) record.InspectedAt = DateTime.Now;
+            string json = Serialize(record);
+            AtomicFileWriter.Write(GetPendingBatchPath(record.BatchId), writer => writer.Write(json));
+        }
+
+        internal void WriteRejection(string batchId, DateTime inspectedAt, long sequence, string parameterId, string reason)
+        {
+            string path = Path.Combine(historyDirectory, "rejected", inspectedAt.ToString("yyyyMMdd", CultureInfo.InvariantCulture),
+                batchId + ".txt");
+            AtomicFileWriter.Write(path, writer =>
+            {
+                writer.WriteLine("BatchId=" + batchId);
+                writer.WriteLine("InspectedAt=" + inspectedAt.ToString("o", CultureInfo.InvariantCulture));
+                writer.WriteLine("CameraSequence=" + sequence.ToString(CultureInfo.InvariantCulture));
+                writer.WriteLine("ParameterId=" + parameterId);
+                writer.WriteLine("Reason=" + reason);
+            });
+        }
+
+        internal void CommitPendingBatch(InspectionHistoryBatchRecord record)
+        {
+            lock (batchSaveSync)
+            {
+                if (record.ExecutionSnapshot != null && record.ExecutionSnapshot.ImageSaveState == AwaitingCameraArchive)
+                    record.ExecutionSnapshot.ImageSaveState = File.Exists(ResolveStoredPath(record.ImagePath))
+                        ? "Saved" : "NotSaved: ArchiveInterrupted";
+                SaveBatchCore(record);
+                File.Delete(GetPendingBatchPath(record.BatchId));
+            }
+        }
+
+        public int PendingBatchCount
+        {
+            get { return Directory.Exists(pendingBatchDirectory) ? Directory.EnumerateFiles(pendingBatchDirectory, "*.json").Count() : 0; }
+        }
+
+        public int RecoverPendingBatches()
+        {
+            return RecoverPendingBatches(null);
+        }
+
+        internal int RecoverPendingBatches(Action<InspectionHistoryBatchRecord> onRecovered,
+            Func<string, bool> isReserved = null, Action<string> onFailure = null)
+        {
+            if (!Directory.Exists(pendingBatchDirectory)) return 0;
+            int recovered = 0;
+            var busyDates = new HashSet<DateTime>();
+            foreach (string journalPath in Directory.EnumerateFiles(pendingBatchDirectory, "*.json"))
+            {
+                InspectionHistoryBatchRecord record = null;
+                try
+                {
+                    var serializer = new DataContractJsonSerializer(typeof(InspectionHistoryBatchRecord));
+                    lock (batchSaveSync)
+                    {
+                        using (var stream = File.OpenRead(journalPath))
+                            record = (InspectionHistoryBatchRecord)serializer.ReadObject(stream);
+                        if (record == null || string.IsNullOrWhiteSpace(record.BatchId) || record.InspectedAt == DateTime.MinValue || record.Objects == null ||
+                            !string.Equals(GetPendingBatchPath(record.BatchId), Path.GetFullPath(journalPath), StringComparison.OrdinalIgnoreCase))
+                            throw new InvalidDataException("補寫檔缺少批次必要欄位，或批次 ID 與檔名不符。");
+                        if (isReserved != null && isReserved(record.BatchId)) continue;
+                        if (busyDates.Contains(record.InspectedAt.Date))
+                        {
+                            if (onFailure != null) onFailure("批次 " + record.BatchId + "：同日資料庫忙碌，延後補寫。");
+                            continue;
+                        }
+                        CommitPendingBatch(record);
+                    }
+                }
+                catch (Exception error)
+                {
+                    string reason = error.Message;
+                    if (error is HistoryDatabaseBusyException && record != null)
+                    {
+                        busyDates.Add(record.InspectedAt.Date);
+                        reason = "資料庫忙碌，稍後重試。";
+                    }
+                    else if (error is SerializationException || error is System.Xml.XmlException)
+                        reason = "補寫檔格式無法讀取。" + reason;
+                    string identity = record == null || string.IsNullOrWhiteSpace(record.BatchId)
+                        ? Path.GetFileName(journalPath) : record.BatchId + "（" + Path.GetFileName(journalPath) + "）";
+                    System.Diagnostics.Debug.WriteLine("History journal retained for retry: " + error);
+                    if (onFailure != null) onFailure(identity + "：" + reason);
+                    continue;
+                }
+                recovered++;
+                try { if (onRecovered != null) onRecovered(record); }
+                catch (Exception error) { System.Diagnostics.Debug.WriteLine("Recovered history notification failed: " + error); }
+            }
+            return recovered;
+        }
+
+        internal void WriteRecoveryIssues(IList<string> issues)
+        {
+            AtomicFileWriter.Write(Path.Combine(historyDirectory, "last-recovery-errors.txt"), writer =>
+            {
+                writer.WriteLine("最近一次歷史補寫異常：" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+                foreach (string issue in issues) writer.WriteLine(issue);
+            });
+        }
+
+        private void SaveBatchCore(InspectionHistoryBatchRecord record)
         {
             if (record == null) throw new ArgumentNullException("record");
             if (string.IsNullOrWhiteSpace(record.BatchId)) record.BatchId = Guid.NewGuid().ToString("N");
@@ -239,6 +385,9 @@ namespace IntegratedImageProcessingApp.Services
             using (var database = new NativeSqliteDatabase(path))
             {
                 EnsureSchema(database);
+                // Read the summary and its objects from the same committed batch revision.
+                // Closing this read-only connection also ends the snapshot on early return.
+                database.Execute("BEGIN");
                 List<object[]> rows = database.Query(
                     "SELECT batch_id, inspected_at, camera_sequence, recipe_id, recipe_name, recipe_snapshot_path, image_path, judgement_complete, undetermined_reason, image_width, image_height, object_count, size_a, size_b, size_ng, size_pending, defect_a, defect_ng, defect_pending, combined_a, combined_b, combined_ng, combined_pending, parameter_id, execution_snapshot_json FROM batches WHERE batch_id=? LIMIT 1",
                     batchId);
@@ -267,24 +416,45 @@ namespace IntegratedImageProcessingApp.Services
 
         private static void EnsureSchema(NativeSqliteDatabase database)
         {
-            database.Execute("PRAGMA journal_mode=WAL");
             database.Execute("PRAGMA synchronous=NORMAL");
             database.Execute("PRAGMA foreign_keys=ON");
-            database.Execute("CREATE TABLE IF NOT EXISTS batches (batch_id TEXT PRIMARY KEY, inspected_at TEXT NOT NULL, camera_sequence INTEGER NOT NULL, recipe_id TEXT, recipe_name TEXT, recipe_snapshot_path TEXT, image_path TEXT, judgement_complete INTEGER NOT NULL, undetermined_reason TEXT, image_width INTEGER NOT NULL, image_height INTEGER NOT NULL, object_count INTEGER NOT NULL, size_a INTEGER NOT NULL, size_b INTEGER NOT NULL, size_ng INTEGER NOT NULL, size_pending INTEGER NOT NULL, defect_a INTEGER NOT NULL, defect_ng INTEGER NOT NULL, defect_pending INTEGER NOT NULL, combined_a INTEGER NOT NULL, combined_b INTEGER NOT NULL, combined_ng INTEGER NOT NULL, combined_pending INTEGER NOT NULL, parameter_id TEXT)");
-            bool hasParameterId = database.Query("PRAGMA table_info(batches)")
-                .Any(row => row.Length > 1 && string.Equals(
-                    Text(row[1]), "parameter_id", StringComparison.OrdinalIgnoreCase));
-            if (!hasParameterId)
+            if (ReadSchemaVersion(database) >= HistorySchemaVersion) return;
+
+            // SQLite requires a journal-mode switch outside a transaction. Concurrent first
+            // opens can both hold a read lock here, causing SQLite to return BUSY immediately.
+            var elapsed = System.Diagnostics.Stopwatch.StartNew();
+            while (true)
             {
-                database.Execute("ALTER TABLE batches ADD COLUMN parameter_id TEXT");
+                try { database.Execute("PRAGMA journal_mode=WAL"); break; }
+                catch (HistoryDatabaseBusyException) when (elapsed.ElapsedMilliseconds < 5000)
+                {
+                    System.Threading.Thread.Sleep(25);
+                }
             }
-            bool hasExecutionSnapshot = database.Query("PRAGMA table_info(batches)")
-                .Any(row => row.Length > 1 && string.Equals(
-                    Text(row[1]), "execution_snapshot_json", StringComparison.OrdinalIgnoreCase));
-            if (!hasExecutionSnapshot)
+
+            database.Execute("BEGIN IMMEDIATE");
+            // No other connection can migrate between this check and COMMIT. If a schema
+            // statement fails, the caller disposes the connection and SQLite rolls back.
+            if (ReadSchemaVersion(database) < HistorySchemaVersion)
             {
-                database.Execute("ALTER TABLE batches ADD COLUMN execution_snapshot_json TEXT");
+                InstallHistorySchema(database);
+                database.Execute("PRAGMA user_version=" + HistorySchemaVersion.ToString(CultureInfo.InvariantCulture));
             }
+            database.Execute("COMMIT");
+        }
+
+        private static int ReadSchemaVersion(NativeSqliteDatabase database)
+        {
+            return Int(database.Query("PRAGMA user_version")[0][0]);
+        }
+
+        private static void InstallHistorySchema(NativeSqliteDatabase database)
+        {
+            database.Execute("CREATE TABLE IF NOT EXISTS batches (batch_id TEXT PRIMARY KEY, inspected_at TEXT NOT NULL, camera_sequence INTEGER NOT NULL, recipe_id TEXT, recipe_name TEXT, recipe_snapshot_path TEXT, image_path TEXT, judgement_complete INTEGER NOT NULL, undetermined_reason TEXT, image_width INTEGER NOT NULL, image_height INTEGER NOT NULL, object_count INTEGER NOT NULL, size_a INTEGER NOT NULL, size_b INTEGER NOT NULL, size_ng INTEGER NOT NULL, size_pending INTEGER NOT NULL, defect_a INTEGER NOT NULL, defect_ng INTEGER NOT NULL, defect_pending INTEGER NOT NULL, combined_a INTEGER NOT NULL, combined_b INTEGER NOT NULL, combined_ng INTEGER NOT NULL, combined_pending INTEGER NOT NULL, parameter_id TEXT, execution_snapshot_json TEXT)");
+            var columns = new HashSet<string>(database.Query("PRAGMA table_info(batches)").Select(row => Text(row[1])),
+                StringComparer.OrdinalIgnoreCase);
+            if (!columns.Contains("parameter_id")) database.Execute("ALTER TABLE batches ADD COLUMN parameter_id TEXT");
+            if (!columns.Contains("execution_snapshot_json")) database.Execute("ALTER TABLE batches ADD COLUMN execution_snapshot_json TEXT");
             database.Execute("CREATE TABLE IF NOT EXISTS objects (id INTEGER PRIMARY KEY AUTOINCREMENT, batch_id TEXT NOT NULL, object_number INTEGER NOT NULL, grid_row INTEGER NOT NULL, grid_column INTEGER NOT NULL, bounds_x INTEGER NOT NULL, bounds_y INTEGER NOT NULL, bounds_width INTEGER NOT NULL, bounds_height INTEGER NOT NULL, size_grade TEXT NOT NULL, defect_grade TEXT NOT NULL, combined_grade TEXT NOT NULL, size_details_json TEXT NOT NULL, defect_details_json TEXT NOT NULL, FOREIGN KEY(batch_id) REFERENCES batches(batch_id) ON DELETE CASCADE)");
             database.Execute("CREATE INDEX IF NOT EXISTS idx_batches_inspected_at ON batches(inspected_at)");
             database.Execute("CREATE INDEX IF NOT EXISTS idx_objects_batch ON objects(batch_id, object_number)");
@@ -372,6 +542,11 @@ namespace IntegratedImageProcessingApp.Services
         private static void TryDelete(string path)
         {
             try { if (File.Exists(path)) File.Delete(path); } catch { }
+        }
+
+        private sealed class HistoryDatabaseBusyException : IOException
+        {
+            internal HistoryDatabaseBusyException(string message) : base(message) { }
         }
 
         private sealed class NativeSqliteDatabase : IDisposable
@@ -507,7 +682,9 @@ namespace IntegratedImageProcessingApp.Services
             private Exception CreateException(int result)
             {
                 string message = handle == IntPtr.Zero ? "SQLite error " + result : PtrToUtf8(sqlite3_errmsg(handle));
-                return new InvalidDataException("歷史資料庫操作失敗：" + message + " (" + result + ")");
+                string detail = "歷史資料庫操作失敗：" + message + " (" + result + ")";
+                if ((result & 255) == 5 || (result & 255) == 6) return new HistoryDatabaseBusyException(detail);
+                return new InvalidDataException(detail);
             }
 
             public void Dispose()

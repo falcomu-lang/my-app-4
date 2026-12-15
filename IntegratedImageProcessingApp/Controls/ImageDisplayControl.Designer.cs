@@ -15,7 +15,7 @@ namespace IntegratedImageProcessingApp.Controls
         {
             if (disposing)
             {
-                DisposeCurrentImage();
+                lock (_imageLock) DisposeCurrentImage();
                 if (components != null)
                 {
                     components.Dispose();

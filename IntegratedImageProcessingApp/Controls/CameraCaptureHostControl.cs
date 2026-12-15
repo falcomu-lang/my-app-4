@@ -252,6 +252,11 @@ namespace IntegratedImageProcessingApp.Controls
             return cameraForm.StartPreviewFromHost(out message);
         }
 
+        public System.Threading.Tasks.Task WaitForPendingSavesAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken))
+        {
+            return cameraForm == null ? System.Threading.Tasks.Task.FromResult(0) : cameraForm.WaitForPendingSavesAsync(cancellationToken);
+        }
+
         public void StopPreview()
         {
             if (cameraForm != null && !cameraForm.IsDisposed)

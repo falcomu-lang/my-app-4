@@ -958,6 +958,13 @@ namespace CameraCaptureApp.Forms
             }
         }
 
+        public async System.Threading.Tasks.Task WaitForPendingSavesAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken))
+        {
+            while (System.Threading.Interlocked.CompareExchange(ref _queuedAutoSaveFrameCount, 0, 0) != 0 ||
+                System.Threading.Interlocked.CompareExchange(ref _snapshotSaveQueueCount, 0, 0) != 0)
+                await System.Threading.Tasks.Task.Delay(50, cancellationToken);
+        }
+
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
             _isClosing = true;

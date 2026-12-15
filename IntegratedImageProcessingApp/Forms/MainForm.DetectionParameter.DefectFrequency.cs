@@ -1313,6 +1313,7 @@ namespace IntegratedImageProcessingApp.Forms
             string parameterId,
             int frequencyIndex = 0)
         {
+            if (DeferInspectionSettingsInvalidation("frequency:" + parameterId + ":" + frequencyIndex, () => RemoveObjectDetectionFrequencyResult(parameterId, frequencyIndex))) return;
             ObjectDetectionFrequencyResult previousResult;
             string resultKey = GetObjectDetectionFrequencyResultKey(parameterId, frequencyIndex);
             if (!string.IsNullOrWhiteSpace(parameterId) &&
@@ -1610,6 +1611,17 @@ namespace IntegratedImageProcessingApp.Forms
         }
 
         private async Task RunObjectDetectionFrequencyAnalysisAsync(
+            string parameterId, bool isCoordinatedRun = false,
+            CancellationToken cancellationToken = default(CancellationToken),
+            int capturedRecipeGeneration = -1, bool includeIndependentCoreDefects = true,
+            int frequencyIndex = 0, Task independentCoreCompletion = null)
+        {
+            await RunTrackedInspectionOperationAsync(() => RunObjectDetectionFrequencyAnalysisCoreAsync(
+                parameterId, isCoordinatedRun, cancellationToken, capturedRecipeGeneration,
+                includeIndependentCoreDefects, frequencyIndex, independentCoreCompletion));
+        }
+
+        private async Task RunObjectDetectionFrequencyAnalysisCoreAsync(
             string parameterId,
             bool isCoordinatedRun = false,
             CancellationToken cancellationToken = default(CancellationToken),
@@ -1618,6 +1630,11 @@ namespace IntegratedImageProcessingApp.Forms
             int frequencyIndex = 0,
             Task independentCoreCompletion = null)
         {
+            if (IsIndependentProcessingDuringInspection())
+            {
+                SetCameraInspectionStatus("本次檢測使用固定設定運行中；修改已保留，請完成後再執行單獨處理。");
+                return;
+            }
             activeObjectDetectionFrequencyUiIndex = frequencyIndex;
             ObjectDetectionFrequencyUiState uiState = objectDetectionFrequencyUiStates[
                 Math.Max(0, Math.Min(frequencyIndex, objectDetectionFrequencyUiStates.Length - 1))];
@@ -1720,7 +1737,8 @@ namespace IntegratedImageProcessingApp.Forms
                 await Task.Yield();
                 EnsureDetectionRecipeGenerationIsCurrent(capturedRecipeGeneration, cancellationToken);
                 Stopwatch sourcePreparationStopwatch = Stopwatch.StartNew();
-                LargeImageSource source = await PrepareObjectDetectionFrequencySourceAsync(parameter);
+                LargeImageSource source = await PrepareObjectDetectionDefectSourceAsync(
+                    parameter, capturedRecipeGeneration, cancellationToken);
                 sourcePreparationStopwatch.Stop();
                 EnsureDetectionRecipeGenerationIsCurrent(capturedRecipeGeneration, cancellationToken);
                 if (source == null)
@@ -1825,8 +1843,7 @@ namespace IntegratedImageProcessingApp.Forms
                     if (!IsDisposed && !cancellationToken.IsCancellationRequested &&
                         capturedRecipeGeneration == Interlocked.CompareExchange(
                             ref detectionRecipeGeneration, 0, 0) &&
-                        string.Equals(activeObjectDetectionParameterId,
-                        parameter.Id, StringComparison.Ordinal))
+                        IsInspectionParameterCurrent(parameter.Id))
                     {
                         SetObjectDetectionDefectRegionStatus(message);
                     }
@@ -1836,7 +1853,7 @@ namespace IntegratedImageProcessingApp.Forms
                 SetObjectDetectionDefectRegionStatus(runParallel
                     ? "平行頻域掃描中：群組內獨立 ROI 同時處理... "
                     : "頻域掃描中：群組內獨立 ROI 依序處理... ");
-                pendingResult = await Task.Run(delegate
+                pendingResult = await RunInspectionWorker(delegate
                 {
                     try
                     {
@@ -1898,7 +1915,7 @@ namespace IntegratedImageProcessingApp.Forms
                         ref detectionRecipeGeneration, 0, 0) ||
                     capturedImageGeneration != imageSourceGeneration ||
                     capturedFlatFieldGeneration != objectDetectionFlatFieldEvaluationGeneration ||
-                    !string.Equals(activeObjectDetectionParameterId, parameter.Id, StringComparison.Ordinal) ||
+                    !IsInspectionParameterCurrent(parameter.Id) ||
                     !string.Equals(CreateObjectDefinitionProcessingSignature(definition),
                         definitionSignature, StringComparison.Ordinal) ||
                     !string.Equals(CreateObjectDetectionFrequencySignature(
@@ -1987,67 +2004,6 @@ namespace IntegratedImageProcessingApp.Forms
             }
         }
 
-        private async Task<LargeImageSource> PrepareObjectDetectionFrequencySourceAsync(
-            ObjectDetectionParameterSettings parameter)
-        {
-            if (IsCurrentObjectDetectionFlatFieldImage(parameter) &&
-                objectDetectionFlatFieldCorrectedLargeSource != null)
-            {
-                return objectDetectionFlatFieldCorrectedLargeSource;
-            }
-
-            bool hasCurrentProfile = objectDetectionFlatFieldSmoothedProfile != null &&
-                string.Equals(objectDetectionFlatFieldProfileParameterId, parameter.Id,
-                    StringComparison.Ordinal) &&
-                objectDetectionFlatFieldProfileImageGeneration == imageSourceGeneration &&
-                objectDetectionFlatFieldProfileMaskGeneration == objectDetectionFlatFieldEvaluationGeneration;
-            bool hasSavedProfile = !string.IsNullOrWhiteSpace(parameter.FlatFieldSavedProfileData) &&
-                string.Equals(parameter.FlatFieldSavedSettingsSignature,
-                    CreateObjectDetectionFlatFieldSettingsSignature(parameter), StringComparison.Ordinal);
-            if (!hasCurrentProfile && !hasSavedProfile)
-            {
-                SetObjectDetectionDefectRegionStatus("缺少有效的平場校正值，頻域分析尚未開始。 ");
-                return null;
-            }
-            if (objectDetectionFlatFieldResultLabel == null)
-            {
-                SetObjectDetectionDefectRegionStatus("平場校正結果尚未準備完成。 ");
-                return null;
-            }
-
-            if (objectDetectionDefectBasePreparationPending)
-            {
-                int waitCount = 0;
-                while (objectDetectionDefectBasePreparationPending && waitCount++ < 1800)
-                {
-                    await Task.Delay(100);
-                }
-            }
-            else
-            {
-                await ShowSavedObjectDetectionFlatFieldCalibration(
-                    parameter,
-                    objectDetectionFlatFieldResultLabel,
-                    null,
-                    hasCurrentProfile);
-            }
-
-            LargeImageSource source = objectDetectionFlatFieldCorrectedLargeSource;
-            if (source == null && IsCurrentObjectDetectionFlatFieldImage(parameter))
-            {
-                source = TryCreateSmallObjectDetectionDefectSource();
-                if (source != null)
-                {
-                    objectDetectionFlatFieldCorrectedLargeSource = source;
-                }
-            }
-            if (!IsCurrentObjectDetectionFlatFieldImage(parameter) || source == null)
-            {
-                SetObjectDetectionDefectRegionStatus("無法取得目前影像的平場校正來源。 ");
-                return null;
-            }
-            return source;
-        }
 
         private static ObjectDetectionFrequencyResult ScanObjectDetectionFrequencyRegions(
             LargeImageSource source,
@@ -2980,6 +2936,13 @@ namespace IntegratedImageProcessingApp.Forms
             }
         }
 
+        private static bool HasObjectDetectionFrequencyCoverage(ObjectDetectionFrequencyResult result, int objectNumber)
+        {
+            List<ObjectDetectionFrequencyCell> cells;
+            return result != null && result.CellsByObject != null &&
+                result.CellsByObject.TryGetValue(objectNumber, out cells) && cells.Count > 0;
+        }
+
         private static long ConvertObjectDetectionFrequencyTicksToMilliseconds(long ticks)
         {
             return ticks <= 0
@@ -3060,6 +3023,8 @@ namespace IntegratedImageProcessingApp.Forms
                 FormatObjectDetectionFrequencyVerticalStretch(result.VerticalStretchPercent),
                 neighborAnomalyCount,
                 result.NeighborComparisonMilliseconds);
+            summary += "\r\n完整窗限制：" + Math.Max(0L, result.ScannedWindowCount - (result.Cells == null ? 0 : result.Cells.Count)).ToString("N0", CultureInfo.CurrentCulture) +
+                " 個候選落點未形成有效窗；邊界、凹角或窄區可能未覆蓋。未覆蓋範圍不代表良品。";
             statusLabel.Text = summary;
             return summary;
         }

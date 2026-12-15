@@ -49,7 +49,7 @@ namespace IntegratedImageProcessingApp.Services
 
             // If a processing worker enters another parallel stage, run that stage on
             // the current worker. This avoids nested worker multiplication and deadlocks.
-            if (WorkerDepth.Value > 0 || toExclusive - fromInclusive <= 1)
+            if (WorkerDepth.Value > 0)
             {
                 for (int index = fromInclusive; index < toExclusive; index++)
                 {

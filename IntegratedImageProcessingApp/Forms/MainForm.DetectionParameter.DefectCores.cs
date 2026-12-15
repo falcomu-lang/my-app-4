@@ -92,7 +92,9 @@ namespace IntegratedImageProcessingApp.Forms
                 {
                     activeObjectDetectionFrequencyUiIndex = 1;
                 }
-                SelectObjectDetectionDefectDisplayForCore(tabs.SelectedIndex);
+                if (tabs.SelectedTab?.Name == "visionAutoTab") leftImageTabControl.SelectedTab = leftOriginalTabPage;
+                else SelectObjectDetectionDefectDisplayForCore(tabs.SelectedTab?.Name == "defectIntegrationTab"
+                    ? ObjectDetectionDefectIntegratedDisplayIndex : tabs.SelectedIndex);
                 ObjectDetectionParameterSettings activeParameter =
                     FindObjectDetectionParameter(activeObjectDetectionParameterId);
                 if (activeParameter != null)
@@ -163,6 +165,7 @@ namespace IntegratedImageProcessingApp.Forms
             }
             tabs.TabPages.Add(BuildObjectDetectionDefectFrequencyTab(parameter, 0));
             tabs.TabPages.Add(BuildObjectDetectionDefectFrequencyTab(parameter, 1));
+            tabs.TabPages.Add(BuildVisionAutoTab(parameter));
             tabs.TabPages.Add(BuildObjectDetectionDefectIntegrationTab(parameter));
             ResizeObjectDetectionDefectCoreTabsToContent();
         }
@@ -1087,10 +1090,8 @@ namespace IntegratedImageProcessingApp.Forms
             layout.Controls.Add(CreateDefectCoreLabel("最大 mm（0 不限）"), 3, 1);
             layout.Controls.Add(CreateDefectCoreLabel("約 pixel"), 4, 1);
 
-            double xScale = GetObjectDetectionDefectDimensionScale(
-                GetCameraXMillimetersPerPixel());
-            double yScale = GetObjectDetectionDefectDimensionScale(
-                GetCameraYMillimetersPerPixel());
+            double xScale = GetCameraXMillimetersPerPixel();
+            double yScale = GetCameraYMillimetersPerPixel();
             NumericUpDown minimumWidth = CreateDefectCoreNumber(
                 0m, 1000000m, 0.1m, 3, (decimal)Math.Max(0, Math.Min(1000000, core.MinimumWidthMillimeters)));
             NumericUpDown maximumWidth = CreateDefectCoreNumber(
@@ -1135,20 +1136,14 @@ namespace IntegratedImageProcessingApp.Forms
             return group;
         }
 
-        private static double GetObjectDetectionDefectDimensionScale(double millimetersPerPixel)
-        {
-            return double.IsNaN(millimetersPerPixel) || double.IsInfinity(millimetersPerPixel) ||
-                millimetersPerPixel <= 0.0 ? 1.0 : millimetersPerPixel;
-        }
-
         private static string FormatMillimetersToPixels(decimal millimeters, double millimetersPerPixel)
         {
             if (millimeters <= 0)
             {
                 return "--";
             }
-            double pixels = Decimal.ToDouble(millimeters) /
-                GetObjectDetectionDefectDimensionScale(millimetersPerPixel);
+            if (millimetersPerPixel <= 0) return "未校正";
+            double pixels = Decimal.ToDouble(millimeters) / millimetersPerPixel;
             return pixels.ToString("0.##", CultureInfo.CurrentCulture) + " px";
         }
 

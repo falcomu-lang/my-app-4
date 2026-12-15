@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -139,6 +139,15 @@ namespace IntegratedImageProcessingApp.Forms
         }
 
         private async Task ShowSavedObjectDetectionFlatFieldCalibration(
+            ObjectDetectionParameterSettings parameter, Label resultLabel, Button showButton,
+            bool useCurrentProfile = false, Action<double> correctionComputed = null)
+        {
+            if (IsIndependentProcessingDuringInspection()) return;
+            await RunTrackedInspectionOperationAsync(() => ShowSavedObjectDetectionFlatFieldCalibrationCore(
+                parameter, resultLabel, showButton, useCurrentProfile, correctionComputed));
+        }
+
+        private async Task ShowSavedObjectDetectionFlatFieldCalibrationCore(
             ObjectDetectionParameterSettings parameter,
             Label resultLabel,
             Button showButton,
@@ -284,7 +293,7 @@ namespace IntegratedImageProcessingApp.Forms
             FlatFieldCalibrationResult result = null;
             try
             {
-                result = await Task.Run(delegate
+                result = await RunInspectionWorker(delegate
                 {
                     var decoded = new FlatFieldCalibrationResult
                     {
@@ -317,13 +326,13 @@ namespace IntegratedImageProcessingApp.Forms
                     return;
                 }
                 if (IsDisposed || resultLabel.IsDisposed ||
-                    !isObjectDetectionParameterImageLayout ||
+                    (!isObjectDetectionParameterImageLayout && inspectionExecutionSettings.Value == null) ||
                     generation != Interlocked.CompareExchange(
                         ref objectDetectionFlatFieldCalibrationGeneration, 0, 0) ||
                     maskGeneration != Interlocked.CompareExchange(
                         ref objectDetectionFlatFieldEvaluationGeneration, 0, 0) ||
                     capturedImageGeneration != imageSourceGeneration ||
-                    !string.Equals(activeObjectDetectionParameterId, parameterId, StringComparison.Ordinal))
+                    !IsInspectionParameterCurrent(parameterId))
                 {
                     return;
                 }
@@ -384,7 +393,7 @@ namespace IntegratedImageProcessingApp.Forms
                     maskGeneration == Interlocked.CompareExchange(
                         ref objectDetectionFlatFieldEvaluationGeneration, 0, 0) &&
                     capturedImageGeneration == imageSourceGeneration &&
-                    string.Equals(activeObjectDetectionParameterId, parameterId, StringComparison.Ordinal);
+                    IsInspectionParameterCurrent(parameterId);
                 if (!IsDisposed && !resultLabel.IsDisposed && isCurrentOperation)
                 {
                     resultLabel.Text = "顯示平場校正結果失敗：" + exception.Message;

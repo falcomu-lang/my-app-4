@@ -1,13 +1,60 @@
 # Project Handoff：整合式影像處理軟體
 
-文件更新日：2026-11-04
-程式碼基準：2026-11-04 工作目錄（包含未提交修改，沒有對應 commit）
+文件更新日：2026-12-15
+程式碼基準：GitHub `main`，含 VisionAuto DLL 直連、歷史資料庫修正與軟體操作手冊。發布交接 ZIP 時的 Git 基線為 `1021e73`。
 Solution：MyApp4.sln
 工作目錄：此文件所在專案根目錄
 
-本次核對目前工作目錄，加入遠端命令選擇性 HMAC 驗證與應用程式平行迴圈共同工作上限，並同步 TCP 結果可靠傳遞現況及文件。程式和文件均未提交。既有完整文件入口為 [docs/README.md](docs/README.md)，Word／PDF 匯出仍以各自匯出日期為準；修改 Markdown 後需重新產出，避免匯出版落後。
+## 下一位 AI 從這裡接手
+
+Windows x64 執行版及離線建置相依檔已發布於 [GitHub Release](https://github.com/falcomu-lang/my-app-4/releases/tag/handoff-2026-12-09-direct-sdk)。這版由主程式直接載入 VisionAuto DLL，SDK 目錄在「全域設定 → 內部參數」設定。[完整操作手冊 PDF](docs/exports/USER_MANUAL.pdf) · [Word 原檔](docs/exports/USER_MANUAL.docx)。
+
+2026-12-09 後續已修正每日歷史資料庫首次同時讀寫的建欄競爭。`InspectionHistoryStore` 用 SQLite 的 `BEGIN IMMEDIATE` 保護版本重查、建表與補欄，完成後同一交易寫入 `user_version=1`。現行版本的查詢直接讀取，單筆摘要和逐片明細使用同一讀取快照。較早的 VisionAuto 交接 ZIP 早於此修正。12 份隔離資料庫結果見[驗證紀錄](docs/VALIDATION_AND_LIMITATIONS.md)。全軟體操作手冊見[操作手冊原稿](docs/USER_MANUAL.md)。
+
+1. 取得 GitHub `main` 後，在含有 `MyApp4.sln` 的根目錄執行 `git status --short --untracked-files=normal`，閱讀 [AGENTS.md](AGENTS.md)。SDK 供應商套件位於 Release 交接 ZIP。相機與 SDK 二進位檔的授權及供應來源請隨部署另行確認。
+2. 先按任務找入口。操作問題看[全程操作手冊](docs/USER_MANUAL.md)與[正式 SDK 和原圖逐片驗收](docs/VISIONAUTO_OPERATOR_GUIDE.md)。程式變更看[目前架構](docs/CURRENT_ARCHITECTURE.md)及下表。驗收結果看[驗收與已知限制](docs/VALIDATION_AND_LIMITATIONS.md)內各日期的紀錄。
+3. 使用 VS MSBuild 及 .NET Framework 4.7.2 Developer Pack，依 [README 的建置步驟](README.md#建置) 還原 NuGet 並指定 SDK 路徑。原工作目錄的 Debug 和 Release 已成功建置，各 0 警告、0 錯誤。兩個舊式專案均有明確的 Compile 清單。
+
+| 交接範圍 | 從哪裡追 | 修改時要維持的行為 |
+|---|---|---|
+| 檔案載圖／相機入口 | `Forms/MainForm.ImageLoading.cs`、`MainForm.CameraCapture.cs`、`MainForm.InspectionOverview.cs` | 八個控制項共用來源。相機從記憶體取得 Mono8，忙碌略過影格並顯示狀態。 |
+| 檢測設定與逐片快照 | `MainForm.ExecutionSnapshot.cs`、`MainForm.DetectionParameter.ResultReview.cs`、`MainForm.InspectionLifetime.cs` | 一次執行固定設定及精度，每個物件各自保存尺寸、缺陷與綜合判定。 |
+| VisionAuto | `MainForm.VisionAuto.cs`、`Services/VisionAutoSession.cs` | 依 ROI ID 從每片原圖取 Mono8，依相同座標轉換回畫。主程式在指定目錄的 AppDomain 載入 SDK。STUB 僅供試檢。 |
+| 歷史、補寫與重跑 | `MainForm.InspectionHistory.cs`、`MainForm.Persistence.cs`、`Services/InspectionHistoryStore.cs` | 批次與參數使用穩定 ID。可重跑的歷史需保存原圖與參數快照。重跑結果留在本機。 |
+| TCP 總控與發送 | `MainForm.ConnectionController.cs`、`MainForm.TcpDelivery.cs`、`Services/InspectionTcpResultStore.cs` | 相機和手動結果各依其來源發布；封包送逐片摘要，缺陷四角保存在本機歷史。 |
+
+表內的 MainForm 檔案位於 `IntegratedImageProcessingApp/Forms`，Services 位於同專案。傳給下一台電腦時，也要盤點執行目錄中的 `config`、`recipe`、歷史與原圖，以及外部 JSON 和其相依樣板。這些資料可能只存在於本機，含站點設定或密碼的檔案應透過內部管道交接。不同電腦需確認原圖與外部配方儲存路徑。
+
+**目前驗收到哪裡。** 2026-12-09 以兩片合成物件、供應商 STUB、隔離 SQLite 及本機 TCP 驗證 ROI 像素、旋轉回畫、待確認與逐片映射。本機原始輸出在 `TestResults/VisionAuto-d09/results.txt`，該目錄由 Git 忽略。可轉交的摘要已收入[驗證文件](docs/VALIDATION_AND_LIMITATIONS.md)。下一個驗收點是取得正式 SDK、產品 JSON 與樣板、已標註每片結果的原圖，先比對「執行 ROI 試檢」及「執行確認」。相機取像、產線速度與跨站網路分別留待設備驗收。
+
+**使用交接 ZIP。** 從 GitHub Release 的 Assets 下載 Windows x64 交接版。解壓到新的資料夾後，根目錄的 `00_先讀我.txt` 有啟動與離線重建步驟。`handoff-info/WORKTREE.txt` 記載封裝當時的 Git 基線與檔案狀態，`handoff-info/SHA256.txt` 列出包內檔案的指紋，並附有建置及 VisionAuto 驗證輸出。現場 Recipe、校正、原圖與歷史資料需另外從設備移轉。
 
 ## 1. 專案定位與目前結論
+
+### VisionAuto SDK 部署
+
+外部缺陷框合併更新後的原始碼快照為 `handoff/my-app-4-source-2026-12-09-vision-merge.zip`。設定頁順序為外部 Recipe、結果整合。DefectIntegrationIncludeVisionAuto 預設為 true，決定是否把 SDK 框的原圖外接矩形列入同片距離合併。試檢結果依原圖、物件及 ROI 驗證有效性；正式檢測取當次結果。SDK 判級與缺陷四角明細仍各自保存。合併離線核對見[驗證紀錄](docs/VALIDATION_AND_LIMITATIONS.md)。
+
+缺陷量測的「外部 Recipe」按物件讀取原始 Mono8 ROI。MainForm.VisionAuto 使用同一個座標轉換執行取樣和回畫。VisionAutoSession 在主程式內建立以 SDK 目錄為基底的 AppDomain，讓 SDK 載入其受控相依檔。試檢和完整檢測共用序列化的 Inspector 呼叫，直接以固定在記憶體中的 Mono8 位址執行 InspectRaw。切換 Recipe 時，新 Inspector 載入成功才替換舊資料。
+
+- 建置方案預設讀取專案根目錄的 `VisionAuto_廠外開發包_v0.8.20.0/SDK_模擬版`。DLL 與配套檔案會放在主程式輸出目錄的 `VisionAuto` 子目錄。可透過 MSBuild 屬性 `VisionAutoSdkDirectory` 指定同介面的 SDK 套件。
+- 部署正式 v0.8.20.0 SDK 時，解壓完整正式 SDK 並找出含 `VisionAuto.Sdk.dll` 的目錄，在「全域設定 → 內部參數」套用該路徑。設備 INI 的 `[Processing] VisionAutoSdkDirectory` 優先於環境變數 `VISIONAUTO_SDK_DIR`，再回退到執行檔旁的 `VisionAuto`。完整檢測在開始時固定目錄設定，同目錄可重用 SDK 載入環境，相同 Recipe 可重用 Inspector。核心版本可從外部 Recipe 分頁和 `logs/visionauto/yyyyMMdd.log` 核對。同步 DLL 呼叫返回後才處理取消與逾時。超過 300 秒的結果會捨棄，門檻可用 `VISIONAUTO_TIMEOUT_SECONDS` 調整。原生程式庫與主程式共用程序，部署正式 SDK 時須核對 OpenCV 原生相依版本並以實際原圖驗收。
+- 檢測參數 INI 及歷史設定快照保存外部 JSON 路徑、SHA-256、缺陷 ROI ID 和是否納入判定。換電腦時需部署同一版產品 JSON 及樣板。歷史重跑會核對 JSON 指紋，外部樣板等相依檔需由部署端按版本保存。
+
+總控頁的收件封存及即時顯示共用 InspectionTcpResultStore.CompareResultOrder。背景讀取完成後更新已建立的站點卡片。個別檔案讀取失敗時，MainForm.ConnectionController 保留路徑供下次開頁或頁面開啟期間重試。MainForm.Persistence 將最近一輪歷史補寫異常寫入 `history/last-recovery-errors.txt`，含時間、批次或檔名及原因，供操作員對帳。
+
+歷史保存入口先預留工作名額，在背景準備 Recipe、選用的手動原圖與批次 JSON。原子寫入 history/pending 成功後才回報接納，再由單一工作者寫 SQLite。相機 TIFF 以暫存檔完成後重新命名，未完成的存圖可與批次接納並行。啟動與每 30 秒會排入補寫工作，依原 BatchId 提交批次及物件。拒收紀錄存於 history/rejected/yyyyMMdd，以 BatchId、CameraSequence 和 ParameterId 對帳。
+
+小圖載入由八個顯示來源槽共同持有一個 SharedDisplayBitmap。繪圖與複製會同步存取底層 Bitmap，最後一個持有者釋放時才回收。歷史頁在開啟或按下查詢時從背景讀取每日 SQLite。一般保存及補寫成功時只傳遞批次摘要，由 UI 依已套用的篩選條件插入並累計統計。查詢期間收到的批次依 BatchId 合併去重。
+2026-11-23 追溯修正涵蓋兩種影像所有權。InspectionImageFile 在準備檔案時複製編碼內容到 Windows 暫存目錄。原圖控制項、執行快照及已接納的手動歷史保存工作持有各自需要的參照，最後一個參照釋放時刪除暫存檔。相機仍直接使用記憶體影格。暫存空間須能容納同時使用的來源；程序若異常終止，可能留下暫存檔。
+
+MainForm.ImageLoading 在套用歷史原圖時把交換下來的八個來源及完整灰階快取交給 MainForm.InspectionHistory。離開重跑頁先透過 InspectionLifetime 排空影像工作，再還原來源與設定。MainForm.ConnectionController 從指定的結果快照建立 TCP 摘要；相機收尾與手動成功確認各有發布入口，歷史重跑留在本機。兩個專案已完成 Debug 建置，實際影像、硬體及跨站驗收仍待執行。
+
+2026-11-05 本輪驗收紀錄見 [EXECUTION_VALIDATION_2026-11-05.md](docs/EXECUTION_VALIDATION_2026-11-05.md)。先前確認的切頁提前返回與 Recipe 取消／快取交接問題已加入程式修正：隱藏的保留頁面可接受本次計算結果；切換前透過 MainForm.InspectionLifetime 等待背景運算及已排入的 UI 收尾。隔離副本的空狀態操作是修改前檢查；本輪程式修改後僅建置驗證，完整影像／相機驗收仍待執行。
+
+本輪加入 `Forms/MainForm.ExecutionSnapshot.cs`：每次執行確認（含相機共用途徑）先深複製完整 SystemParameterSettings，保留 Original 供結果／歷史，Working 供既有運算正規化。AsyncLocal 讓本次呼叫鏈的 systemParameters 查詢使用 Working；獨立 UI 編輯仍使用 editableSystemParameters。涵蓋上游 ROI、前處理、影像關聯、物件定義及檢測條件，另固定設備精度、Recipe ID／名稱與 RunId。編輯觸發的主要快取清理延後到本次完成；獨立物件／缺陷／頻域執行入口在檢測中暫拒重入。明確換圖或切換 Recipe 仍保留原有取消規則。它尚不是獨立 pipeline，UI 欄位與快取仍共用，需依修正對照文件驗收重入與取消情境。
+
+最新風險修正對照：[REVIEW_REMEDIATION_2026-11-05.md](docs/REVIEW_REMEDIATION_2026-11-05.md)。新增 PersistenceQueue、MainForm.Persistence 與 MainForm.TcpDelivery；第二輪另補可取消的關閉等待、history/pending 批次補寫、inbox-receipts 內容索引及暫時 I/O 錯誤重試；已接入跨頁取像保留、逐站回執、背景批次重送、計算結果歷史、精度執行快照及正常關閉排空。原 review 分數為修正前快照，未重新評分。
 
 2026-11-04 最新全檔靜態掃描與重點呼叫鏈審查見 [CODE_DEEP_REVIEW_CURRENT.html](docs/CODE_DEEP_REVIEW_CURRENT.html)，20 面向合計 57／100，涵蓋 111 個 C# 檔。歷史精度快照、INI 原子寫入、角色啟動驗證、TCP 持久結果及命令 HMAC 已在目前來源中覆核；部分較早文件仍有過期敘述，當前實作以這次來源證據為準。優先風險為跨頁影格轉送、ACK 信任邊界、主程式無界存圖、單項 worker 上限捷徑與執行快照固定時機。評分不是實機或影像驗收。
 
@@ -88,11 +135,13 @@ CameraCaptureModule / Sapera
 
 主程式依全域設定啟動本機 TCP listener，也可在「連線總控角色」連接多個被控站。設定可指定本機站點 ID、監聽 IPv4／Port、允許連線、站點 ID／名稱／IP／Port、重連、心跳逾時及進入總控頁自動連線。
 
-目前以換行分隔 JSON 傳輸，包含 hello、station-status、command、command-ack、inspection-result、result-ack 等類型。總控端可傳送取像／檢測命令；被控端回傳狀態與逐物件等級，不傳影像本身。檢測結果會先寫入 `tcp-results/outbox`，相容總控端接收後先將結果寫入 `tcp-results/inbox/yyyyMMdd` 再回 ACK；發送端收到 ACK 後才刪除待送檔，斷線期間保留並於相容 peer 連線後重送。接收端依 ResultId 去重，較舊重送仍封存並 ACK，但不覆蓋總控畫面較新的結果。此機制仍需多機斷線／重啟驗收；目前沒有保留期限管理，且共享 outbox 不代表多個總控 peer 各自獨立確認。
+目前以換行分隔 JSON 傳輸，包含 hello、station-status、command、command-ack、inspection-result、result-ack 等類型。總控端可傳送取像／檢測命令，被控端回傳狀態與逐物件等級。檢測結果先寫入 `tcp-results/outbox`。相容總控端將結果寫入 `tcp-results/inbox/yyyyMMdd` 後回 ACK。發送端以 `.delivery` 記錄已登記站台及簽收進度，全部簽收後先刪結果再刪回執。InspectionTcpResultStore 在啟動後的首次背景掃描列出既有回執，分批核對，刪檔失敗會排入重試。MainForm.TcpDelivery 即使沒有已連線站台也會執行清理。接收端依站點與 ResultId 去重。隔離環境已用本機 TCP 雙接收站確認鎖檔、重啟及部分簽收補送。跨實體電腦的連線仍待現場驗證。
 
 被控端可選擇要求命令驗證。啟用時，被控端的 `RequireAuthenticatedCommands=true` 與總控端相對應站點的 `CommandSecret` 必須使用相同金鑰（至少 16 字元、不含空白）；命令以 HMAC-SHA256 簽章，綁定命令 ID、命令、來源／目標站點與 UTC 時間，接受時間偏差為 ±2 分鐘。接受過的命令 ID 會以日資料夾持久化在 `tcp-results/accepted-commands/yyyyMMdd`，防止重播。舊設定預設不強制驗證以維持相容。金鑰以明文存在設定檔，TCP 沒有 TLS；驗證目前只保護 command，不保護狀態／結果來源，也不提供傳輸加密或完整設備安全認證。需確保兩端時間同步。
 
 ### 2.6 角色切換與密碼
+
+啟動時直接依 `LastSelectedRole` 初始化目前角色、下拉選單及可見功能，再由 `MainForm_Load` 開啟該角色的首頁。四種角色均免啟動密碼；手動按「套用」切換時依下表驗證。
 
 左側角色控制分為「目前角色」標籤、候選角色下拉選單及「套用」按鈕；選下拉項目不會立即變更權限。取消密碼視窗或驗證失敗時，會還原下拉選擇並維持原角色。成功套用才更新頁面可見項目並保存 `LastSelectedRole` 至 `config/device-settings.ini`。
 
@@ -153,7 +202,7 @@ CameraCaptureModule / Sapera
 | snapshot/yyyyMMdd | 手動載入圖片執行確認後，供歷史記錄連結與重跑的影像副本。 | 由歷史紀錄功能按需複製；若複製失敗會保留來源路徑並記錄診斷。 |
 | history/yyyyMMdd.db | 每日 SQLite 批次與逐物件明細。 | 使用 Windows winsqlite3.dll；啟用 WAL 與交易，schema 會補上 parameter_id 欄位以相容舊 DB。 |
 | history/recipe-snapshots/{SHA256}.ini | 歷史批次對應的完整 Recipe／參數快照。 | 正規化後以 SHA-256 去重；歷史重跑以批次保存的 ParameterId 找當時使用的參數。 |
-| tcp-results/outbox | 尚未收到結果 ACK 的逐筆檢測結果 JSON。 | 收到相容總控端的 result-ack 後刪除；沒有保留期限清理。 |
+| tcp-results/outbox | 每筆檢測結果 JSON 及逐站 ACK 的 .delivery 回執。 | 全部已登記站台簽收後清理，暫時鎖檔可於解鎖或重啟後補清。待簽收資料沒有保留期限。 |
 | tcp-results/inbox/yyyyMMdd | 總控端已落盤的逐筆檢測結果 JSON。 | ResultId 去重；這是 TCP 接收封存，不是每日檢測歷史 DB。 |
 | tcp-results/accepted-commands/yyyyMMdd | 被控端已接受的簽章命令 ID。 | 僅在啟用命令驗證時使用，防止相同 ID 被重播。 |
 | logs/camera/app.log | CameraCaptureModule 的 AppLogger 記錄相機模組例外。 | 寫在執行檔目錄下 logs/camera。 |
@@ -248,6 +297,10 @@ WinForms 的 `.resx` 資源檔保存對應表單／控制項的字串、圖示�
 | IntegratedImageProcessingApp/Forms/MainForm.DetectionParameter.DefectIntegration.cs | 暗／亮／頻域候選合併、ROI 群組結果表、套用／取消及雙擊聚焦。 |
 | IntegratedImageProcessingApp/Forms/MainForm.DetectionParameter.DefectFrequency.cs | 頻域異常一／二 UI、掃描工作區、MASK 視窗查詢、加窗能量、鄰格比較、快取、計時與 overlay。 |
 | IntegratedImageProcessingApp/Forms/MainForm.DetectionParameter.ResultReview.cs | 結果確認 UI、載圖／選參數、執行工作協調、記憶體快照及顯示時間。 |
+| IntegratedImageProcessingApp/Forms/MainForm.InspectionLifetime.cs | 影像工作／UI 收尾租約、取消後非阻塞等待、Recipe 切換接納閘門、執行參數身份檢查。新增編譯單元已列入 csproj。 |
+| IntegratedImageProcessingApp/Forms/MainForm.BitmapTransfer.cs | 五條大圖預覽工作之 Bitmap 所有權移交、排程失敗／過期結果清理、UI 快取接收。以 overlay generation 防止舊工作回填已清理的快取。 |
+| IntegratedImageProcessingApp/Forms/MainForm.ImageLoading.cs | 檔案來源兩階段準備／套用、八個顯示來源交換、成功後的快取失效及大圖灰階資料移交。PreparedOriginalImage 明確持有未套用或交換後的舊資源。 |
+| IntegratedImageProcessingApp/Controls/ImageDisplayControl.SourceExchange.cs | 顯示來源與檢視狀態的無事件交換槽；交換期間保留舊來源，失敗可反向交換，成功後再更新畫面。 |
 | IntegratedImageProcessingApp/Forms/MainForm.DetectionParameter.ResultReview.GoodJudgement.cs | 結果確認中的逐物件 A/B/NG 尺寸判定、公式運算及狀態按鈕。 |
 
 ### 6.4 主程式 Services
@@ -353,7 +406,7 @@ WinForms 的 `.resx` 資源檔保存對應表單／控制項的字串、圖示�
 - Sapera SDK 的 DALSA.SaperaLT.SapClassBasic.dll。
 - LSI8181_64.dll 與相容的相機／米輪驅動和硬體。
 
-兩個專案在 Any CPU solution configuration 下仍設定為 x64。預設 SDK 搜尋位置位於這個 repository 的相鄰使用者專案路徑；換開發機時應設定 CameraSdkDirectory 和 LsiNativeDirectory。
+兩個專案在 Any CPU 方案組態下均設定為 x64。相機與米輪預設 SDK 搜尋位置位於相鄰的使用者專案路徑，換開發機時應設定 CameraSdkDirectory 和 LsiNativeDirectory。VisionAuto 另有建置用的 VisionAutoSdkDirectory 與執行時的 VISIONAUTO_SDK_DIR。
 
 ~~~powershell
 msbuild .\MyApp4.sln /t:Build /p:Configuration=Debug /p:Platform="Any CPU" /p:CameraSdkDirectory="C:\path\to\Sapera" /p:LsiNativeDirectory="C:\path\to\LSI\x64"
@@ -414,7 +467,7 @@ msbuild .\MyApp4.sln /t:Build /p:Configuration=Debug /p:Platform="Any CPU" /p:Ca
 - 操作手冊及功能規格以 b512791 為準，對應 58 個來源錨點；完整檔案職責仍沿用本文件與 ARCHITECTURE_REVIEW 的 107 檔盤點。
 - 全域 Y 高度限制目前僅在相機入口；手動結果確認依參數參考寬高拒絕不符圖，且不保證拒收歷史。應列為後續入口一致性工作。
 - 尺寸 mm 開關只控制尺寸換算，缺陷 X/Y mm 篩選直接使用全域精度。歷史快照未保存當時精度，重跑可能改值。
-- TCP inspection-result 已採持久 outbox／inbox、ACK、重送與 ResultId 去重；這不等同 TLS 或每個總控 peer 的獨立送達保證。TCP 同站 peer 清理已依連線實例比對，仍需重疊重連實測。
+- TCP inspection-result 已採持久 outbox／inbox、逐站 ACK、重送與 ResultId 去重。回執以已登記站台 ID 為單位。TCP 同站 peer 清理已依連線實例比對，仍需重疊重連實測。
 - 總覽持續取像／檢測跨頁的生命週期、歷史標定快照、TCP 加密與處理效能仍需驗收。驗收狀態見 docs/VALIDATION_AND_LIMITATIONS.md；其中案例是待執行計畫，不是測試通過紀錄。
 
 ### 圖文版文件 1.1
@@ -423,3 +476,20 @@ msbuild .\MyApp4.sln /t:Build /p:Configuration=Debug /p:Platform="Any CPU" /p:Ca
 - 操作手冊 27 頁、規格書 18 頁，Word 與 PDF 已同步插圖與圖說，逐頁檢視共 45 頁。圖解索引為 [docs/ILLUSTRATED_GUIDE.md](docs/ILLUSTRATED_GUIDE.md)，各圖列出程式來源。
 - 圖片是依 b512791 繪製的教學示意，配置與數值為範例；不代表實際截圖或檢出效果驗證。此次未修改 C#、參數或硬體控制程式。
 - 重畫與同步入口為 docs/tools/build_documents.py；不要只改 PNG，應修改 build_illustrations.py 的原稿及章節對照後重建。核對記錄與雜湊在 docs/DOCUMENTATION_VERIFICATION.json。
+
+## 2026-11-23 逐片判定與歷史選取
+
+- 一般缺陷核心在 ROI 交集遮罩建立後計算有效像素，完成分析後依物件編號歸入核心結果。結果確認和快照使用同一個逐片判級方法，總覽、歷史與 TCP 使用快照品級。
+- 設備設定以 0 表示缺乏有效校正。保存其他設備設定時會保留缺漏的鍵或原有無效字串。歷史快照中已保存的有效正數仍依原值使用；舊版曾補成 1.0 的值與手動填入的 1.0 無法事後區分。
+- 歷史頁共用選取批次的背景讀取工作，同時最多讀取一筆明細。切換選取或離頁會使舊請求失效。連續新增摘要時保留選取與已載入的明細。
+
+### 小圖結果確認
+
+- 頁首依逐片尺寸與缺陷品級統計，優先順序為不良、待確認、良品。
+- 同次量測的工作共用一張小圖 Bitmap。建立量測遮罩時依該 Bitmap 互斥讀取，各工作取得自己的遮罩後可平行量測。
+- 一般缺陷與頻域分析共用已校正影像的取得流程。小圖在目前影像、參數與遮罩版本均符合時，從校正後的小圖建立記憶體來源。結果確認可在開啟參數編輯頁之前執行。
+
+### Recipe 更新與站點狀態
+
+- DetectionRecipeCatalogService 依清單的絕對路徑建立具名互斥鎖，協調同一 Windows 工作階段內的清單編輯、參數載入及復原。沿用既有 Recipe ID、INI 路徑與 JSON 格式。更新期間的 `*.recipe-update` 保存舊參數或標記原檔缺漏，清單的 UpdatedUtc 是提交依據。下次讀取時可完成中斷的復原。
+- TCP 的 IsInspecting 代表本機總覽或遠端持續檢測正在運作。本機啟動成功、停止、啟動失敗或斷線時會立即發布狀態。站點卡片收到回報後會把模式與狀態文字一併顯示。

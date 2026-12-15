@@ -110,6 +110,14 @@ namespace IntegratedImageProcessingApp.Forms
         {
             if (disposing)
             {
+                if (historyRecoveryTimer != null) { historyRecoveryTimer.Dispose(); historyRecoveryTimer = null; }
+                if (inspectionHistoryPreviousImage != null) { inspectionHistoryPreviousImage.Dispose(); inspectionHistoryPreviousImage = null; }
+                if (activeInspectionFile != null) { activeInspectionFile.Release(); activeInspectionFile = null; }
+                ClearObjectDetectionResultReviewSnapshot();
+                lock (visionAutoLock)
+                {
+                    if (visionAutoSession != null) { visionAutoSession.Dispose(); visionAutoSession = null; }
+                }
                 if (detectionRecipeCancellationTokenSource != null)
                 {
                     detectionRecipeCancellationTokenSource.Cancel();

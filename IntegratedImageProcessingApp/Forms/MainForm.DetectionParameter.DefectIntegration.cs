@@ -28,6 +28,10 @@ namespace IntegratedImageProcessingApp.Forms
             public bool IsFrequency { get; set; }
 
             public int FrequencyIndex { get; set; }
+
+            public string VisionDefectType { get; set; }
+
+            public bool IsVisionAuto { get { return CoreKey == "VisionAuto"; } }
         }
 
         private const byte ObjectDetectionDefectIntegrationDarkFlag = 1;
@@ -43,15 +47,22 @@ namespace IntegratedImageProcessingApp.Forms
             public List<ObjectDetectionDefectIntegrationCandidate> Candidates { get; set; }
         }
 
-        private readonly Dictionary<string, List<ObjectDetectionDefectIntegrationGroup>>
-            objectDetectionDefectIntegrationCache =
-                new Dictionary<string, List<ObjectDetectionDefectIntegrationGroup>>(StringComparer.Ordinal);
+        private sealed class DefectIntegrationCacheEntry
+        {
+            public ObjectDetectionParameterSettings Parameter;
+            public Dictionary<int, VisionPart> VisionParts;
+            public List<ObjectDetectionDefectIntegrationGroup> Groups;
+        }
+
+        private readonly Dictionary<string, DefectIntegrationCacheEntry> objectDetectionDefectIntegrationCache =
+            new Dictionary<string, DefectIntegrationCacheEntry>(StringComparer.Ordinal);
 
         private CheckBox objectDetectionDefectIntegrationDarkCheckBox;
         private CheckBox objectDetectionDefectIntegrationBrightCheckBox;
         private CheckBox objectDetectionDefectIntegrationMixedCheckBox;
         private CheckBox objectDetectionDefectIntegrationFrequencyCheckBox;
         private CheckBox objectDetectionDefectIntegrationFrequency2CheckBox;
+        private CheckBox objectDetectionDefectIntegrationVisionAutoCheckBox;
         private NumericUpDown objectDetectionDefectIntegrationDistanceInput;
         private DataGridView objectDetectionDefectIntegrationResultsGrid;
         private Label objectDetectionDefectIntegrationResultsStatus;
@@ -60,7 +71,7 @@ namespace IntegratedImageProcessingApp.Forms
         private TabPage BuildObjectDetectionDefectIntegrationTab(
             ObjectDetectionParameterSettings parameter)
         {
-            var page = new TabPage("結果整合");
+            var page = new TabPage("結果整合") { Name = "defectIntegrationTab" };
             var content = new Panel
             {
                 Dock = DockStyle.Fill,
@@ -72,7 +83,7 @@ namespace IntegratedImageProcessingApp.Forms
             var mergeGroup = new GroupBox
             {
                 Dock = DockStyle.Top,
-                Height = 164,
+                Height = 192,
                 Text = "缺陷合併方式",
                 Padding = new Padding(8, 16, 8, 4)
             };
@@ -124,6 +135,14 @@ namespace IntegratedImageProcessingApp.Forms
             mergeOptions.Controls.Add(objectDetectionDefectIntegrationMixedCheckBox);
             mergeOptions.Controls.Add(objectDetectionDefectIntegrationFrequencyCheckBox);
             mergeOptions.Controls.Add(objectDetectionDefectIntegrationFrequency2CheckBox);
+            objectDetectionDefectIntegrationVisionAutoCheckBox = new CheckBox
+            {
+                AutoSize = true,
+                Text = "納入外部 Recipe 缺陷框",
+                Checked = parameter.DefectIntegrationIncludeVisionAuto,
+                Margin = new Padding(2, 1, 0, 1)
+            };
+            mergeOptions.Controls.Add(objectDetectionDefectIntegrationVisionAutoCheckBox);
             mergeGroup.Controls.Add(mergeOptions);
 
             var distanceGroup = new GroupBox
@@ -274,11 +293,13 @@ namespace IntegratedImageProcessingApp.Forms
                 objectDetectionDefectIntegrationFrequencyCheckBox.Checked;
             parameter.DefectIntegrationIncludeFrequency2 =
                 objectDetectionDefectIntegrationFrequency2CheckBox.Checked;
+            parameter.DefectIntegrationIncludeVisionAuto = objectDetectionDefectIntegrationVisionAutoCheckBox.Checked;
             parameter.DefectIntegrationMergeDistancePixels =
                 (double)objectDetectionDefectIntegrationDistanceInput.Value;
             InvalidateObjectDetectionDefectIntegrationCache(parameter.Id);
             SaveSystemParameters();
             RefreshObjectDetectionDefectIntegrationResults(parameter);
+            RefreshObjectDetectionDefectDisplay();
             ImageDisplayControl display = GetObjectDetectionDefectDisplayControl(
                 ObjectDetectionDefectIntegratedDisplayIndex);
             if (display != null)
@@ -308,6 +329,7 @@ namespace IntegratedImageProcessingApp.Forms
                 parameter.DefectIntegrationIncludeFrequency;
             objectDetectionDefectIntegrationFrequency2CheckBox.Checked =
                 parameter.DefectIntegrationIncludeFrequency2;
+            objectDetectionDefectIntegrationVisionAutoCheckBox.Checked = parameter.DefectIntegrationIncludeVisionAuto;
             objectDetectionDefectIntegrationDistanceInput.Value =
                 (decimal)Math.Max(0, Math.Min(
                     1000000,
@@ -357,9 +379,10 @@ namespace IntegratedImageProcessingApp.Forms
                 else if (hasBright) typeParts.Add("亮");
                 else if (hasDark) typeParts.Add("暗");
                 if (hasFrequency) typeParts.Add("頻域");
+                if (group.Candidates.Any(item => item.IsVisionAuto)) typeParts.Add("外部 Recipe");
                 string type = string.Join("+", typeParts);
                 string sources = string.Join("、", group.Candidates
-                    .Select(item => item.IsFrequency
+                    .Select(item => item.IsVisionAuto ? GetVisionDefectSourceLabel(item.VisionDefectType) : item.IsFrequency
                         ? (item.FrequencyIndex == 1 ? "頻域異常二" : "頻域異常一")
                         : GetObjectDetectionDefectCoreLabel(
                             GetObjectDetectionDefectCoreIndex(item.CoreKey)))
@@ -391,7 +414,10 @@ namespace IntegratedImageProcessingApp.Forms
             string pendingAnalysisMessage = !frequency1Ready || !frequency2Ready
                 ? "已勾選納入頻域異常，但對應分析尚未完成；整合判定待確認。"
                 : null;
-            SetObjectDetectionDefectIntegrationResultsStatus(
+            var trial = parameter.DefectIntegrationIncludeVisionAuto && !isObjectDetectionResultReviewMode &&
+                !isObjectDetectionResultReviewRunning ? GetCurrentVisionTrial(parameter) : null;
+            string trialLabel = trial != null && trial.Values.Any(part => part.IsStub) ? "模擬試檢（STUB）　" : "";
+            SetObjectDetectionDefectIntegrationResultsStatus(trialLabel + (
                 pendingAnalysisMessage != null
                     ? pendingAnalysisMessage
                     : (parameter.DefectIntegrationIncludeFrequency && !parameter.DefectFrequencyEnabled) ||
@@ -406,7 +432,7 @@ namespace IntegratedImageProcessingApp.Forms
                     : selectedObjectDetectionNumber > 0
                         ? "物件" + selectedObjectDetectionNumber.ToString(CultureInfo.InvariantCulture) +
                             " 整合出 " + groups.Count.ToString("N0", CultureInfo.CurrentCulture) + " 組缺陷"
-                        : "全部 ROI 共整合出 " + groups.Count.ToString("N0", CultureInfo.CurrentCulture) + " 組缺陷");
+                        : "全部 ROI 共整合出 " + groups.Count.ToString("N0", CultureInfo.CurrentCulture) + " 組缺陷"));
         }
 
         private void ObjectDetectionDefectIntegrationResultsGrid_CellDoubleClick(
@@ -459,6 +485,7 @@ namespace IntegratedImageProcessingApp.Forms
 
         private void InvalidateObjectDetectionDefectIntegrationCache(string parameterId)
         {
+            if (DeferInspectionSettingsInvalidation("integration:" + parameterId, () => InvalidateObjectDetectionDefectIntegrationCache(parameterId))) return;
             if (string.IsNullOrWhiteSpace(parameterId))
             {
                 objectDetectionDefectIntegrationCache.Clear();
@@ -486,7 +513,7 @@ namespace IntegratedImageProcessingApp.Forms
         private List<ObjectDetectionDefectIntegrationGroup> GetObjectDetectionDefectIntegrationGroups(
             ObjectDetectionParameterSettings parameter)
         {
-            if (IsActiveObjectDetectionResultReviewSnapshot(parameter))
+            if (!isObjectDetectionResultReviewRunning && IsActiveObjectDetectionResultReviewSnapshot(parameter))
             {
                 return objectDetectionResultReviewSnapshot.IntegrationGroups ??
                     new List<ObjectDetectionDefectIntegrationGroup>();
@@ -504,10 +531,12 @@ namespace IntegratedImageProcessingApp.Forms
                 TryGetCurrentObjectDetectionFrequencyResult(parameter, out frequencyResult1, 0);
             bool frequencyResult2Available = includeFrequency2 &&
                 TryGetCurrentObjectDetectionFrequencyResult(parameter, out frequencyResult2, 1);
-            List<ObjectDetectionDefectIntegrationGroup> cached;
-            if (objectDetectionDefectIntegrationCache.TryGetValue(parameter.Id, out cached))
+            var visionParts = parameter.DefectIntegrationIncludeVisionAuto ? GetVisionPartsForIntegration(parameter) : null;
+            DefectIntegrationCacheEntry cached;
+            if (objectDetectionDefectIntegrationCache.TryGetValue(parameter.Id, out cached) &&
+                ReferenceEquals(cached.Parameter, parameter) && ReferenceEquals(cached.VisionParts, visionParts))
             {
-                return cached;
+                return cached.Groups;
             }
 
             EnsureObjectDetectionDefectCores(parameter);
@@ -544,9 +573,20 @@ namespace IntegratedImageProcessingApp.Forms
                 frequencyResult2Available ? frequencyResult2 : null,
                 1);
 
+            if (visionParts != null)
+                foreach (var part in visionParts)
+                    foreach (var mark in part.Value.Marks)
+                        candidates.Add(new ObjectDetectionDefectIntegrationCandidate
+                        {
+                            CoreKey = "VisionAuto", VisionDefectType = mark.Type, ObjectNumber = part.Key,
+                            Bounds = RectangleF.FromLTRB(mark.Corners.Min(p => p.X), mark.Corners.Min(p => p.Y),
+                                mark.Corners.Max(p => p.X), mark.Corners.Max(p => p.Y))
+                        });
+
             List<ObjectDetectionDefectIntegrationGroup> groups =
                 MergeObjectDetectionDefectIntegrationCandidates(parameter, candidates);
-            objectDetectionDefectIntegrationCache[parameter.Id] = groups;
+            objectDetectionDefectIntegrationCache[parameter.Id] = new DefectIntegrationCacheEntry
+                { Parameter = parameter, VisionParts = visionParts, Groups = groups };
             return groups;
         }
 
@@ -591,7 +631,8 @@ namespace IntegratedImageProcessingApp.Forms
             {
                 parents[index] = index;
                 ObjectDetectionDefectIntegrationCandidate candidate = candidates[index];
-                sourceFlags[index] = candidate.IsFrequency
+                // External SDK boxes have no bright/dark polarity.
+                sourceFlags[index] = candidate.IsVisionAuto ? (byte)0 : candidate.IsFrequency
                     ? ObjectDetectionDefectIntegrationFrequencyFlag
                     : candidate.IsBright == true
                         ? ObjectDetectionDefectIntegrationBrightFlag
@@ -791,6 +832,7 @@ namespace IntegratedImageProcessingApp.Forms
             using (var brightPen = new Pen(Color.DarkOrange, Math.Max(1f, 2f * zoom)))
             using (var mixedPen = new Pen(Color.Magenta, Math.Max(1f, 2f * zoom)))
             using (var frequencyPen = new Pen(Color.DeepSkyBlue, Math.Max(1f, 2f * zoom)))
+            using (var visionPen = new Pen(Color.OrangeRed, Math.Max(1f, 2f * zoom)))
             using (var darkFrequencyPen = new Pen(Color.Red, Math.Max(1f, 2f * zoom))
             {
                 DashStyle = DashStyle.Dash
@@ -819,7 +861,8 @@ namespace IntegratedImageProcessingApp.Forms
                         candidate.IsBright == true && candidate.Core != null &&
                         candidate.Core.ShowOrangeBoxes);
                     bool showFrequency = group.Candidates.Any(candidate => candidate.IsFrequency);
-                    if (!showDark && !showBright && !showFrequency)
+                    bool showVision = group.Candidates.Any(candidate => candidate.IsVisionAuto);
+                    if (!showDark && !showBright && !showFrequency && !showVision)
                     {
                         continue;
                     }
@@ -828,7 +871,7 @@ namespace IntegratedImageProcessingApp.Forms
                         ? showFrequency ? mixedFrequencyPen : mixedPen
                         : showDark ? showFrequency ? darkFrequencyPen : darkPen
                         : showBright ? showFrequency ? brightFrequencyPen : brightPen
-                        : frequencyPen;
+                        : showFrequency ? frequencyPen : visionPen;
                     GraphicsState state = graphics.Save();
                     try
                     {
@@ -844,7 +887,7 @@ namespace IntegratedImageProcessingApp.Forms
                         bool hasFrequencyResult = frequencyIndex == 1
                             ? hasFrequencyResult2
                             : hasFrequencyResult1;
-                        if (showFrequency && hasFrequencyResult && frequencyResult != null &&
+                        if (showFrequency && !showVision && hasFrequencyResult && frequencyResult != null &&
                             frequencyResult.ObjectPolygons != null &&
                             frequencyResult.ObjectPolygons.TryGetValue(
                                 group.ObjectNumber,

@@ -180,6 +180,11 @@ namespace IntegratedImageProcessingApp.Forms
 
         private void StartObjectDefinitionProcessing(string definitionId)
         {
+            if (IsIndependentProcessingDuringInspection())
+            {
+                SetCameraInspectionStatus("本次檢測使用固定設定運行中；修改已保留，請完成後再執行單獨處理。");
+                return;
+            }
             ObjectDefinitionSettings definition = FindObjectDefinition(definitionId);
             if (definition == null || !HasConfiguredObjectDefinitionSource(definition))
             {
@@ -206,7 +211,7 @@ namespace IntegratedImageProcessingApp.Forms
             }
 
             pendingObjectDefinitionProcessingSignature = processingSignature;
-            BeginInvoke(new Action(delegate
+            BeginInspectionWorkerCallback(new Action(delegate
             {
                 if (!string.Equals(
                         pendingObjectDefinitionProcessingSignature,
@@ -314,7 +319,7 @@ namespace IntegratedImageProcessingApp.Forms
 
             ClearObjectDetectionFlatFieldMaskOverlays();
             statusLabel.Text = definition.DisplayName + " 影像處理中...使用 OpenCV CCL";
-            Task.Run(
+            _ = RunInspectionWorker(
                 delegate
                 {
                     var completedResults = new Dictionary<string, List<ObjectDefinitionDetectedObject>>(StringComparer.Ordinal);
@@ -409,7 +414,7 @@ namespace IntegratedImageProcessingApp.Forms
                         long elapsedMilliseconds = Math.Max(1, stopwatch.ElapsedMilliseconds);
                         displaySourceMasks = completedSourceMasks;
                         completedSourceMasks = null;
-                        BeginInvoke(
+                        BeginInspectionWorkerCallback(
                             new Action(
                                 delegate
                                 {
@@ -499,7 +504,7 @@ namespace IntegratedImageProcessingApp.Forms
                         Debug.WriteLine(ex);
                         try
                         {
-                            BeginInvoke(
+                            BeginInspectionWorkerCallback(
                                 new Action(
                                     delegate
                                     {
@@ -581,7 +586,7 @@ namespace IntegratedImageProcessingApp.Forms
 
             ClearObjectDetectionFlatFieldMaskOverlays();
             statusLabel.Text = definition.DisplayName + " 影像處理中...使用 OpenCV CCL";
-            Task.Run(
+            _ = RunInspectionWorker(
                 delegate
                 {
                     var completedResults = new Dictionary<string, List<ObjectDefinitionDetectedObject>>(StringComparer.Ordinal);
@@ -669,7 +674,7 @@ namespace IntegratedImageProcessingApp.Forms
                         rightResult = null;
                         try
                         {
-                            BeginInvoke(
+                            BeginInspectionWorkerCallback(
                                 new Action(
                                     delegate
                                     {
@@ -789,7 +794,7 @@ namespace IntegratedImageProcessingApp.Forms
                         Debug.WriteLine(ex);
                         try
                         {
-                            BeginInvoke(
+                            BeginInspectionWorkerCallback(
                                 new Action(
                                     delegate
                                     {
@@ -1108,6 +1113,7 @@ namespace IntegratedImageProcessingApp.Forms
 
         private void InvalidateObjectDefinitionResults()
         {
+            if (DeferInspectionSettingsInvalidation("objects", () => InvalidateObjectDefinitionResults())) return;
             lock (objectDefinitionResultLock)
             {
                 objectDefinitionResultGeneration++;

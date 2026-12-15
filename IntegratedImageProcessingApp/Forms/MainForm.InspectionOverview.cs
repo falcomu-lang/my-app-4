@@ -144,6 +144,7 @@ namespace IntegratedImageProcessingApp.Forms
         private volatile bool isInspectionOverviewInspectionModeActive;
         private bool inspectionOverviewInspectionStartedPreview;
         private bool inspectionOverviewHasUninspectedCameraImage;
+        private bool inspectionOverviewHiddenCapturePending;
         private bool inspectionOverviewCameraImageCapturedSubscribed;
         private int inspectionOverviewAcceptNextCameraFrame;
         private long inspectionOverviewCameraImageSequence;
@@ -196,6 +197,12 @@ namespace IntegratedImageProcessingApp.Forms
                 mainLayoutPanel.ResumeLayout(true);
             }
 
+            if (inspectionOverviewHiddenCapturePending && inspectionOverviewPendingGrayscaleFrame != null)
+            {
+                inspectionOverviewHiddenCapturePending = false;
+                ApplyInspectionOverviewCameraImage(inspectionOverviewPendingGrayscaleFrame.CreateBitmapCopy(),
+                    inspectionOverviewCameraImageSequence, inspectionOverviewPendingGrayscaleFrame);
+            }
             RefreshInspectionOverview();
             UpdateInspectionOverviewCameraStatus();
             if (inspectionOverviewCameraTimer == null)
@@ -227,18 +234,18 @@ namespace IntegratedImageProcessingApp.Forms
             isInspectionOverviewActive = false;
             if (cameraCaptureHostControl != null)
             {
-                cameraCaptureHostControl.OverviewCaptureForwardingEnabled = false;
+                cameraCaptureHostControl.OverviewCaptureForwardingEnabled = captureModeRemainsActive;
                 cameraCaptureHostControl.SuppressAutomaticInspectionForwarding =
                     captureModeRemainsActive || remoteContinuousCaptureActive ||
                     Interlocked.CompareExchange(ref remoteInspectionRequested, 0, 0) != 0;
-                if (inspectionOverviewCameraImageCapturedSubscribed)
+                if (!captureModeRemainsActive && inspectionOverviewCameraImageCapturedSubscribed)
                 {
                     cameraCaptureHostControl.OverviewImageCaptured -=
                         CameraCaptureHostControl_OverviewImageCaptured;
                     inspectionOverviewCameraImageCapturedSubscribed = false;
                 }
             }
-            if (inspectionOverviewCameraTimer != null)
+            if (!captureModeRemainsActive && inspectionOverviewCameraTimer != null)
             {
                 inspectionOverviewCameraTimer.Stop();
             }
@@ -870,6 +877,11 @@ namespace IntegratedImageProcessingApp.Forms
         private Dictionary<int, ResultReviewDefectGrade> GetInspectionOverviewDefectGrades(
             ObjectDetectionResultReviewSnapshot snapshot)
         {
+            return MergeVisionGrades(GetBuiltInOverviewDefectGrades(snapshot), snapshot.Parameter, snapshot.VisionResults);
+        }
+
+        private Dictionary<int, ResultReviewDefectGrade> GetBuiltInOverviewDefectGrades(ObjectDetectionResultReviewSnapshot snapshot)
+        {
             var grades = (snapshot.Objects ?? new List<ObjectDefinitionDetectedObject>())
                 .Where(item => item != null)
                 .GroupBy(item => item.Number)
@@ -884,6 +896,7 @@ namespace IntegratedImageProcessingApp.Forms
                 return grades;
             }
 
+            var requiredCores = new List<ObjectDetectionDefectCoreResult>();
             bool hasEnabledAnalysis = false;
             foreach (ObjectDetectionDefectCoreSettings core in
                 (parameter.DefectDetectionCores ?? new List<ObjectDetectionDefectCoreSettings>())
@@ -895,12 +908,14 @@ namespace IntegratedImageProcessingApp.Forms
                 }
 
                 hasEnabledAnalysis = true;
+                ObjectDetectionDefectCoreResult coreResult;
                 if ((!core.DarkThresholdEnabled && !core.BrightThresholdEnabled) ||
                     snapshot.CoreResults == null ||
-                    !snapshot.CoreResults.ContainsKey(core.CoreKey))
+                    !snapshot.CoreResults.TryGetValue(core.CoreKey, out coreResult) || coreResult == null)
                 {
                     return grades;
                 }
+                requiredCores.Add(coreResult);
             }
 
             if (IsObjectDetectionDefectFrequencyIntegrationRequired(parameter, 0))
@@ -926,14 +941,10 @@ namespace IntegratedImageProcessingApp.Forms
 
             HashSet<int> ngObjects = new HashSet<int>(
                 (snapshot.IntegrationGroups ?? new List<ObjectDetectionDefectIntegrationGroup>())
-                    .Where(group => group != null)
+                    .Where(group => group != null && group.Candidates.Any(candidate => !candidate.IsVisionAuto))
                     .Select(group => group.ObjectNumber));
-            foreach (int objectNumber in grades.Keys.ToList())
-            {
-                grades[objectNumber] = ngObjects.Contains(objectNumber)
-                    ? ResultReviewDefectGrade.Ng
-                    : ResultReviewDefectGrade.A;
-            }
+            ApplyObjectDefectGrades(grades, parameter, ngObjects, requiredCores,
+                snapshot.FrequencyResult, snapshot.Frequency2Result);
             return grades;
         }
 
@@ -1283,7 +1294,14 @@ namespace IntegratedImageProcessingApp.Forms
             object sender,
             CameraCaptureApp.Services.CameraImageAcquiredEventArgs e)
         {
-            if (e == null || !isInspectionOverviewActive ||
+            if (isInspectionHistoryRerunActive && isInspectionOverviewInspectionModeActive)
+            {
+                Interlocked.Increment(ref cameraInspectionFramesDropped);
+                return;
+            }
+            if (e == null || isInspectionShutdownRequested || isDetectionRecipeTransitionInProgress ||
+                isObjectDetectionResultReviewRunning ||
+                (!isInspectionOverviewActive && !isInspectionOverviewContinuousCaptureActive && !isInspectionOverviewInspectionModeActive) ||
                 (!isInspectionOverviewContinuousCaptureActive && !isInspectionOverviewInspectionModeActive &&
                     Interlocked.CompareExchange(ref inspectionOverviewAcceptNextCameraFrame, 0, 0) == 0) ||
                 IsDisposed || !IsHandleCreated ||
@@ -1293,7 +1311,14 @@ namespace IntegratedImageProcessingApp.Forms
                 return;
             }
             Interlocked.Exchange(ref inspectionOverviewAcceptNextCameraFrame, 0);
+            int frameRecipeGeneration = Interlocked.CompareExchange(ref detectionRecipeGeneration, 0, 0);
 
+            if (!isInspectionOverviewActive && isInspectionOverviewInspectionModeActive)
+            {
+                Interlocked.Exchange(ref inspectionOverviewCameraImageUpdateInFlight, 0);
+                CameraCaptureHostControl_ImageAcquired(sender, e);
+                return;
+            }
             Bitmap image = null;
             Bitmap pendingImage = null;
             try
@@ -1309,12 +1334,24 @@ namespace IntegratedImageProcessingApp.Forms
                 image = null;
                 Bitmap capturedImage = pendingImage;
                 CameraCaptureApp.Services.CameraGrayscaleFrame capturedFrame = frame;
-                BeginInvoke(new Action(async delegate
+                BeginInspectionWorkerAsyncCallback(async delegate
                 {
                     bool transferred = false;
                     try
                     {
-                        if (isInspectionOverviewActive &&
+                        if (isDetectionRecipeTransitionInProgress || frameRecipeGeneration !=
+                            Interlocked.CompareExchange(ref detectionRecipeGeneration, 0, 0)) return;
+                        if (!isInspectionOverviewActive && isInspectionOverviewContinuousCaptureActive)
+                        {
+                            // Keep the latest preview without replacing another page's review snapshot.
+                            inspectionOverviewImageDisplay.SetDisplayImage(capturedImage, true);
+                            transferred = true;
+                            inspectionOverviewPendingGrayscaleFrame = capturedFrame;
+                            inspectionOverviewCameraImageSequence = sequenceNumber;
+                            inspectionOverviewHasUninspectedCameraImage = true;
+                            inspectionOverviewHiddenCapturePending = true;
+                        }
+                        else if ((isInspectionOverviewActive || isInspectionOverviewContinuousCaptureActive) &&
                             inspectionOverviewImageDisplay != null &&
                             !inspectionOverviewImageDisplay.IsDisposed)
                         {
@@ -1341,7 +1378,7 @@ namespace IntegratedImageProcessingApp.Forms
                         Interlocked.Exchange(ref inspectionOverviewCameraImageUpdateInFlight, 0);
                         UpdateInspectionOverviewCameraButtons();
                     }
-                }));
+                });
                 pendingImage = null;
             }
             catch (Exception exception)
@@ -1440,6 +1477,7 @@ namespace IntegratedImageProcessingApp.Forms
                 cameraCaptureHostControl.DisconnectCamera();
                 UpdateInspectionOverviewCameraStatus();
                 SetCameraInspectionStatus("攝影機已斷開連線。");
+                QueueStationStatusPublish(true);
                 return;
             }
 
@@ -1563,6 +1601,7 @@ namespace IntegratedImageProcessingApp.Forms
             {
                 StopInspectionOverviewInspectionMode(true);
                 SetCameraInspectionStatus("已停止持續檢測；正在處理的影像會完成，之後不再自動檢測。");
+                QueueStationStatusPublish(true);
                 return;
             }
 
@@ -1611,6 +1650,7 @@ namespace IntegratedImageProcessingApp.Forms
                 {
                     StopInspectionOverviewInspectionMode(false);
                     SetCameraInspectionStatus("無法啟動檢測取像：" + previewMessage);
+                    QueueStationStatusPublish(true);
                     return;
                 }
             }
@@ -1618,6 +1658,7 @@ namespace IntegratedImageProcessingApp.Forms
             UpdateInspectionOverviewCameraButtons();
             if (hasCameraImage)
             {
+                QueueStationStatusPublish(true);
                 await RunInspectionOverviewPendingFrameAsync(true);
                 return;
             }
@@ -1625,6 +1666,7 @@ namespace IntegratedImageProcessingApp.Forms
             SetCameraInspectionStatus(cameraCaptureHostControl.IsSoftwareTriggerMode
                 ? "持續檢測中，等待米輪觸發影像。再按一次「停止檢測」即可停止。"
                 : "持續檢測中，等待攝影機影像。再按一次「停止檢測」即可停止。");
+            QueueStationStatusPublish(true);
         }
 
         private void StopInspectionOverviewInspectionMode(bool stopCameraPreview)

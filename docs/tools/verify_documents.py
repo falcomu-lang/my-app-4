@@ -16,6 +16,8 @@ from build_documents import clean
 ROOT = Path(__file__).resolve().parents[2]
 DOCS = ROOT / "docs"
 parser = argparse.ArgumentParser()
+parser.add_argument("--document", choices=("USER_MANUAL", "SYSTEM_SPECIFICATION"),
+                    help="Verify a single updated export; defaults to both documents.")
 parser.add_argument("--render-dir", type=Path, default=Path(tempfile.gettempdir()) / "my-app-4-document-review")
 args = parser.parse_args()
 args.render_dir.mkdir(parents=True, exist_ok=True)
@@ -33,7 +35,7 @@ for path in DOCS.rglob("*.md"):
             errors.append(f"Missing link: {path.name}: {target}")
         checked_links += 1
 report = {"checked_local_links": checked_links, "documents": [], "errors": errors}
-for stem in ("USER_MANUAL", "SYSTEM_SPECIFICATION"):
+for stem in ([args.document] if args.document else ("USER_MANUAL", "SYSTEM_SPECIFICATION")):
     document = Document(DOCS / "exports" / (stem + ".docx"))
     docx_text = "\n".join(
         [p.text for p in document.paragraphs] +

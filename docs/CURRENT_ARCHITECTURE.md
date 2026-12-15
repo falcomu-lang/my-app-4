@@ -1,6 +1,6 @@
 # 整合式影像處理軟體目前架構
 
-文件版本 1.2　核對日期 2026-11-04　程式基準：目前工作目錄，含未提交修改
+原架構盤點日期 2026-11-04。2026-12-09 補充目前兩個專案、VisionAuto 資料流及建置狀態。當期工作目錄及已驗收範圍見[交接入口](../PROJECT_HANDOFF.md#下一位-ai-從這裡接手)。
 
 本程式的功能流程符合單攝影機檢測應用的方向。維護負擔集中在主視窗：操作頁、檢測排程、影像資源及結果保存共用大量欄位。現有專案可以漸進整理，應先處理會影響連續運轉的問題。
 
@@ -13,7 +13,7 @@
 | IntegratedImageProcessingApp | WinForms 執行檔 | 找物件、Recipe、量測、缺陷、總覽、歷史及 TCP/IP |
 | CameraCaptureModule | 類別庫 | Sapera 相機、取像設定、預覽、米輪及相關彈出視窗 |
 
-兩個專案的目標為 .NET Framework 4.7.2，實際平台是 x64。方案名稱顯示 Any CPU，不表示可部署為 32 位元。主程式依賴 OpenCvSharp、其原生元件、Sapera SDK、LSI 米輪原生 DLL 與 Windows SQLite runtime。
+兩個專案均使用 .NET Framework 4.7.2 和 x64 平台，方案組態名稱為 Any CPU。主程式依賴 OpenCvSharp、其原生元件、Sapera SDK、LSI 米輪原生 DLL 與 Windows SQLite runtime。主程式從設定的 SDK 目錄直接載入 VisionAuto DLL，按片送入 ROI 並接收判定與缺陷框。
 
 既有結構盤點為 107 個自有 C# 檔、約 84,908 行；主 MainForm 有 44 個 partial、約 58,301 行。數值包含註解、空行及 Designer，排除套件和建置輸出。partial 雖分檔，編譯後仍是一個類別。
 
@@ -40,17 +40,19 @@ flowchart TD
     Objects --> Flat[平場校正]
     Objects --> Size[尺寸計算與良品判定]
     Flat --> Defect[七個一般缺陷核心與兩個頻域分析]
+    Objects --> ROI[逐片擷取原圖 Mono8 ROI]
+    ROI --> SDK[程序內 VisionAuto SDK]
+    SDK --> Result
     Size --> Result[MainForm 結果快照]
     Defect --> Result
     Result --> UI[結果確認與檢測總覽]
     Result --> History[歷史紀錄]
-    Grid[量測表格內容] --> History
-    Result --> TCP[TCP 站點狀態]
+    Result --> TCP[TCP 逐片摘要]
 ~~~
 
 相機資料已經透過 Mono8 記憶體影格直接進入檢測。主程式背景存 TIFF 是另一條工作，不需完成存檔才能開始檢測。
 
-主要耦合在於相機與歷史重跑借用結果確認頁的執行方法；部分處理仍要求控制項存在。結果也包含大量 MainForm 內部型別，歷史尺寸明細又讀取表格儲存格，尚未形成完全獨立的執行引擎。
+相機與歷史重跑共用結果確認頁的執行方法。部分處理仍要求控制項存在，結果也包含 MainForm 內部型別。歷史尺寸明細來自計算快照，外部缺陷座標隨對應物件寫入歷史。
 
 ## 3 主要檔案責任
 
@@ -69,6 +71,7 @@ flowchart TD
 | DefectCores、DefectProcessing、DefectEnhancement | 一般核心 UI、前處理、增強、門檻與連通元件 |
 | DefectFrequency | 兩組頻域設定、掃描、能量、鄰格比較、快取與顯示 |
 | DefectIntegration、DefectDisplay | 候選合併、結果表、熱圖、框與處理圖 |
+| MainForm.VisionAuto、VisionAutoSession | 分頁、原圖 ROI 像素與回畫、逐片整合、程序內 SDK 呼叫 |
 | ResultReview | 一次完整確認、計時、平行排程及結果快照 |
 | InspectionOverview、CameraCapture | 相機入口、模式、總覽、影像背景保存 |
 | InspectionHistory | 查詢 UI、記錄映射、圖片保存與歷史重跑 |
@@ -124,10 +127,10 @@ Recipe 包含找物件流程、檢測參數、來源關聯、量測、平場、�
 
 以下為靜態程式路徑與目前程式狀態；尚未代表設備驗收通過。詳見驗收清單 L01 至 L12。
 
-- 離開檢測總覽時，模式旗標可能保留，但本機影格轉送會被關閉。持續運行尚未完全脫離頁面。
+- 活動總覽模式離頁後會保留影格訂閱；完整檢測引擎仍依賴結果確認 UI，尚未抽成常駐獨立 runtime。
 - TCP 同站 peer 清理已比對連線實例，避免舊 peer 的 finally 移除新 peer；重疊重連仍需多機實測。
-- 歷史 Recipe 快照未包含當時全域 X/Y 精度；之後改標定會影響重跑數值與 mm 篩選。
-- 歷史尺寸明細依賴顯示表格欄位，調整 UI 可能改變保存內容。
+- 歷史批次已保存 ExecutionSnapshot（X/Y 精度、mm 開關、站點、版號），重跑套用此快照；舊資料缺精度時拒絕重跑。
+- 歷史尺寸明細已改由計算結果快照建立，另保存原始數值及單位；更完整的 UI／執行引擎隔離仍待整理。
 - 應用程式自有平行迴圈已受共用 worker 上限約束；OpenCV 原生執行緒、存圖工作、影像記憶體與程序總資源仍無統一預算。
 - 持續取像／檢測切換到其他主頁後的完整影格轉送與重回頁面行為仍需實機長時間驗收。
 - TCP 命令 HMAC 驗證是 opt-in；不含 TLS，也不驗證 station-status／inspection-result 的來源。
@@ -143,4 +146,4 @@ Recipe 包含找物件流程、檢測參數、來源關聯、量測、平場、�
 msbuild .\MyApp4.sln /t:Build /p:Configuration=Debug /p:Platform="Any CPU" /p:CameraSdkDirectory="C:\SDK\Sapera" /p:LsiNativeDirectory="C:\SDK\LSI\x64"
 ~~~
 
-舊式 csproj 逐一列出 Compile，新增 C# 檔案必須同步加入。Repository 沒有獨立自動化測試專案。2026-10-30 的建置嘗試因環境無 dotnet CLI，改用 VS2019 MSBuild 後停在方案組態階段並中止；沒有取得此版本成功建置的證據。
+舊式 csproj 逐一列出 Compile，新增 C# 檔案必須同步加入。Repository 沒有獨立自動化測試專案。2026-12-09 已使用 VS2019 MSBuild 重建 Debug 和 Release，兩者均為 0 警告、0 錯誤。正式 SDK 與實機驗收項目詳見[驗收與已知限制](VALIDATION_AND_LIMITATIONS.md)。

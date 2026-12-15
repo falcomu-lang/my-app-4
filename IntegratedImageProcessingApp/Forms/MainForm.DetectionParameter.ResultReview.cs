@@ -64,6 +64,8 @@ namespace IntegratedImageProcessingApp.Forms
             public string Error { get; set; }
         }
 
+        private List<ResultReviewMeasurementRowResult> latestReviewMeasurementRows = new List<ResultReviewMeasurementRowResult>();
+
         private sealed class ResultReviewMeasurementCalculationResult
         {
             public List<ResultReviewMeasurementRowResult> Rows { get; set; }
@@ -73,6 +75,10 @@ namespace IntegratedImageProcessingApp.Forms
 
         private sealed class ObjectDetectionResultReviewSnapshot : IDisposable
         {
+            public InspectionHistoryExecutionSnapshot ExecutionSettings { get; set; }
+            public SystemParameterSettings SourceSettings { get; set; }
+            public string RecipeName { get; set; }
+            public List<ResultReviewMeasurementRowResult> MeasurementRows { get; set; }
             public string ParameterId { get; set; }
             public string ImagePath { get; set; }
             public string SettingsSignature { get; set; }
@@ -87,11 +93,13 @@ namespace IntegratedImageProcessingApp.Forms
             public Dictionary<int, ResultReviewGoodJudgementGrade> SizeGrades { get; set; }
             public Dictionary<int, Point> ObjectGridPositions { get; set; }
             public Dictionary<string, ObjectDetectionDefectCoreResult> CoreResults { get; set; }
+            public Dictionary<int, VisionPart> VisionResults { get; set; }
             public Dictionary<string, Cv.Mat> MeasurementMasks { get; set; }
             public ObjectDetectionFrequencyResult FrequencyResult { get; set; }
             public ObjectDetectionFrequencyResult Frequency2Result { get; set; }
             public List<ObjectDetectionDefectIntegrationGroup> IntegrationGroups { get; set; }
             public LargeImageSource OriginalLargeSource { get; set; }
+            public InspectionImageFile OriginalFile { get; set; }
             public LargeImageSource CorrectedLargeSource { get; set; }
             public Bitmap OriginalBitmap { get; set; }
             public Bitmap CorrectedBitmap { get; set; }
@@ -106,6 +114,7 @@ namespace IntegratedImageProcessingApp.Forms
 
             public void Dispose()
             {
+                if (OriginalFile != null) { OriginalFile.Release(); OriginalFile = null; }
                 if (CoreResults != null)
                 {
                     DisposeObjectDetectionDefectCoreResults(CoreResults);
@@ -310,6 +319,19 @@ namespace IntegratedImageProcessingApp.Forms
                 mainLayoutPanel.ResumeLayout(true);
                 imageLayoutPanel.ResumeLayout(true);
                 leftImageTabControl.ResumeLayout(true);
+            }
+
+            // Re-entering this page must not rebuild/clear the in-flight run's state.
+            if (isObjectDetectionResultReviewRunning)
+            {
+                lock (deferredSettingsLock)
+                {
+                    if (runningInspectionSettings != null)
+                        activeObjectDetectionParameterId = runningInspectionSettings.ParameterId;
+                }
+                SetObjectDetectionResultReviewControlsEnabled(false);
+                UpdateObjectDetectionResultReviewTimingMemo();
+                return;
             }
 
             string currentImagePath = systemParameters.LastImagePath;
@@ -573,7 +595,7 @@ namespace IntegratedImageProcessingApp.Forms
                 Margin = new Padding(4)
             };
             objectDetectionResultReviewRunButton.Click +=
-                async delegate { await RunObjectDetectionResultReviewAsync(false, true); };
+                async delegate { await RunObjectDetectionResultReviewAsync(recordHistory: true); };
             header.Controls.Add(objectDetectionResultReviewRunButton, 4, 0);
 
             objectDetectionResultReviewStatusLabel = new Label
@@ -905,15 +927,11 @@ namespace IntegratedImageProcessingApp.Forms
                 }
 
                 Stopwatch imageLoadStopwatch = Stopwatch.StartNew();
-                objectDetectionResultReviewImageLoadMilliseconds = null;
-                objectDetectionResultReviewImageLoadSucceeded = null;
-                ResetObjectDetectionResultReviewProcessingTimings();
-                UpdateObjectDetectionResultReviewTimingMemo();
 
                 Size selectedSize;
                 try
                 {
-                    selectedSize = await Task.Run(() => LargeImageSource.ReadImageSize(dialog.FileName));
+                    selectedSize = await RunInspectionWorker(() => LargeImageSource.ReadImageSize(dialog.FileName));
                 }
                 catch (Exception exception)
                 {
@@ -952,18 +970,32 @@ namespace IntegratedImageProcessingApp.Forms
                     return;
                 }
 
-                isLoadingImage = true;
-                SetObjectDetectionResultReviewControlsEnabled(false);
                 bool imageLoadedSuccessfully = false;
+                IDisposable imageTransition = null;
+                PreparedOriginalImage prepared = null;
+                long preparationMilliseconds = 0;
                 try
                 {
-                    objectDetectionResultReviewStatusLabel.Text = "正在載入圖片...";
-                    systemParameters.LastImagePath = dialog.FileName;
-                    await LoadImageIntoOriginalDisplaysAsync(
-                        dialog.FileName,
-                        System.Threading.CancellationToken.None);
+                    int recipeGeneration = System.Threading.Interlocked.CompareExchange(ref detectionRecipeGeneration, 0, 0);
+                    System.Threading.CancellationToken preparationToken = detectionRecipeCancellationTokenSource.Token;
+                    isLoadingImage = true;
+                    SetObjectDetectionResultReviewControlsEnabled(false);
+                    imageLoadStopwatch.Restart();
+                    prepared = await PrepareOriginalImageAsync(dialog.FileName, preparationToken);
                     imageLoadStopwatch.Stop();
-                    objectDetectionResultReviewImageLoadMilliseconds = imageLoadStopwatch.ElapsedMilliseconds;
+                    preparationMilliseconds = imageLoadStopwatch.ElapsedMilliseconds;
+                    EnsureDetectionRecipeGenerationIsCurrent(recipeGeneration, preparationToken);
+                    if (prepared.Size != selectedSize)
+                        throw new InvalidDataException("圖片在尺寸確認後已變更，未替換目前來源。");
+                    imageTransition = await EnterDetectionRecipeTransitionAsync("切換結果確認圖片");
+                    imageLoadStopwatch.Restart();
+                    CommitPreparedOriginalImage(prepared, detectionRecipeCancellationTokenSource.Token);
+                    objectDetectionResultReviewImageLoadMilliseconds = null;
+                    objectDetectionResultReviewImageLoadSucceeded = null;
+                    ResetObjectDetectionResultReviewProcessingTimings();
+                    UpdateObjectDetectionResultReviewTimingMemo();
+                    imageLoadStopwatch.Stop();
+                    objectDetectionResultReviewImageLoadMilliseconds = preparationMilliseconds + imageLoadStopwatch.ElapsedMilliseconds;
                     objectDetectionResultReviewImageLoadSucceeded = true;
                     UpdateObjectDetectionResultReviewTimingMemo();
                     if (!IsObjectDetectionResultReviewUiAvailable())
@@ -971,7 +1003,6 @@ namespace IntegratedImageProcessingApp.Forms
                         return;
                     }
                     objectDetectionResultReviewImagePath = dialog.FileName;
-                    ClearObjectDetectionResultReviewResults();
                     if (objectDetectionResultReviewReferenceImageSize.IsEmpty)
                     {
                         objectDetectionResultReviewReferenceImageSize = selectedSize;
@@ -981,10 +1012,17 @@ namespace IntegratedImageProcessingApp.Forms
                         selectedSize.Width.ToString("N0", CultureInfo.CurrentCulture) + " x " +
                         selectedSize.Height.ToString("N0", CultureInfo.CurrentCulture) + ")";
                     objectDetectionResultReviewStatusLabel.Text = "圖片已載入，準備依目前參數更新所有結果...";
+                    if (!string.IsNullOrEmpty(prepared.PostCommitWarning))
+                        objectDetectionResultReviewStatusLabel.Text = "圖片已載入；後續處理警告：" + prepared.PostCommitWarning;
                     RefreshObjectDetectionFlatFieldDisplay();
                     RefreshObjectDetectionMeasurementDisplay();
                     RefreshObjectDetectionDefectDisplay();
-                    imageLoadedSuccessfully = true;
+                    imageLoadedSuccessfully = string.IsNullOrEmpty(prepared.PostCommitWarning);
+                }
+                catch (OperationCanceledException)
+                {
+                    imageLoadStopwatch.Stop();
+                    SetObjectDetectionResultReviewStatus("已取消換圖；原圖與 ROI 保留。");
                 }
                 catch (Exception exception)
                 {
@@ -995,12 +1033,15 @@ namespace IntegratedImageProcessingApp.Forms
                     objectDetectionResultReviewImageLoadMilliseconds = imageLoadStopwatch.ElapsedMilliseconds;
                     objectDetectionResultReviewImageLoadSucceeded = false;
                     UpdateObjectDetectionResultReviewTimingMemo();
-                    SetObjectDetectionResultReviewStatus("圖片載入失敗：" + exception.Message);
+                    SetObjectDetectionResultReviewStatus(
+                        (prepared != null && prepared.Committed ? "圖片已載入，但後續操作未完成：" : "圖片載入失敗，原圖保留：") + exception.Message);
                 }
                 finally
                 {
                     isLoadingImage = false;
                     SetObjectDetectionResultReviewControlsEnabled(true);
+                    try { if (prepared != null) prepared.Dispose(); }
+                    finally { if (imageTransition != null) imageTransition.Dispose(); }
                 }
 
                 if (imageLoadedSuccessfully && IsObjectDetectionResultReviewUiAvailable())
@@ -1012,7 +1053,8 @@ namespace IntegratedImageProcessingApp.Forms
             }
         }
 
-        private async Task RunObjectDetectionResultReviewAsync(
+        private async Task RunObjectDetectionResultReviewCoreAsync(
+            InspectionRunSource source,
             bool preserveCurrentSnapshot = false,
             bool recordHistory = false)
         {
@@ -1031,7 +1073,7 @@ namespace IntegratedImageProcessingApp.Forms
             var choice = objectDetectionResultReviewParameterComboBox == null
                 ? null
                 : objectDetectionResultReviewParameterComboBox.SelectedItem as ResultReviewParameterChoice;
-            ObjectDetectionParameterSettings parameter = choice == null ? null : choice.Parameter;
+            ObjectDetectionParameterSettings parameter = ResolveInspectionExecutionParameter(choice == null ? null : choice.Parameter);
             if (parameter == null)
             {
                 objectDetectionResultReviewStatusLabel.Text = "請先選擇檢測參數。";
@@ -1081,6 +1123,8 @@ namespace IntegratedImageProcessingApp.Forms
 
             string currentSettingsSignature =
                 CreateObjectDetectionResultReviewSettingsSignature(parameter, definition);
+            bool rawVisionOnly = parameter.VisionAutoEnabled && !preflightFrequency1Enabled && !preflightFrequency2Enabled &&
+                !parameter.DefectDetectionCores.Any(c => c != null && c.Enabled);
             bool settingsChangedSinceLastSuccessfulRun =
                 objectDetectionResultReviewLastSuccessfulImageGeneration.HasValue &&
                 (objectDetectionResultReviewLastSuccessfulImageGeneration.Value != imageContentGeneration ||
@@ -1093,6 +1137,8 @@ namespace IntegratedImageProcessingApp.Forms
                     currentSettingsSignature,
                     StringComparison.Ordinal));
 
+            activeInspectionExecutionSnapshot = CaptureInspectionExecutionSettings();
+            visionAutoRunResults = null;
             isObjectDetectionResultReviewRunning = true;
             SetObjectDetectionResultReviewControlsEnabled(false);
             ClearObjectDetectionResultReviewResults(preserveCurrentSnapshot);
@@ -1170,6 +1216,7 @@ namespace IntegratedImageProcessingApp.Forms
                 objectDetectionResultReviewStatusLabel.Text =
                     "已找到 " + objects.Count.ToString("N0", CultureInfo.CurrentCulture) +
                     " 個物件，正在載入參數內保存的 MASK 與平場校正值...";
+                if (!rawVisionOnly)
                 using (var flatFieldOperationStatus = new Label())
                 {
                     await ApplyObjectDetectionFlatFieldMaskAsync(
@@ -1257,11 +1304,11 @@ namespace IntegratedImageProcessingApp.Forms
                     "平場校正完成，尺寸量測將依物件平行處理，並與缺陷檢測同時運算...";
                 statusLabel.Text = parameter.DisplayName + " 結果確認：缺陷與尺寸並行運算中...";
 
-                leftImageTabControl.SelectedTab =
+                if (isObjectDetectionResultReviewMode) leftImageTabControl.SelectedTab =
                     objectDetectionDefectDisplayTabPages[ObjectDetectionDefectIntegratedDisplayIndex];
                 objectDetectionResultReviewConcurrentComputationStopwatch = Stopwatch.StartNew();
                 StartObjectDetectionResultReviewTimingStage("尺寸量測與缺陷檢測並行運算");
-                measurementTask = Task.Run(
+                measurementTask = RunInspectionWorker(
                     () => CalculateObjectDetectionResultReviewMeasurements(
                         parameter,
                         objects,
@@ -1287,7 +1334,7 @@ namespace IntegratedImageProcessingApp.Forms
                     !settingsChangedSinceLastSuccessfulRun &&
                     TryGetCurrentObjectDetectionFrequencyResult(parameter, out frequency2Result, 1);
 
-                if (parameter.DefectParallelExecutionEnabled)
+                if (!rawVisionOnly && parameter.DefectParallelExecutionEnabled)
                 {
                     objectDetectionResultReviewStatusLabel.Text =
                         "正在平行執行一般缺陷條件" +
@@ -1340,12 +1387,12 @@ namespace IntegratedImageProcessingApp.Forms
                     UpdateObjectDetectionResultReviewTimingMemo();
                     if (includeFrequency || includeFrequency2)
                     {
-                        leftImageTabControl.SelectedTab =
+                        if (isObjectDetectionResultReviewMode) leftImageTabControl.SelectedTab =
                             objectDetectionDefectDisplayTabPages[ObjectDetectionDefectIntegratedDisplayIndex];
                         InvalidateObjectDetectionDefectIntegrationDisplay();
                     }
                 }
-                else
+                else if (!rawVisionOnly)
                 {
                     await RunObjectDetectionDefectProcessingAsync(
                         parameter.Id,
@@ -1425,7 +1472,7 @@ namespace IntegratedImageProcessingApp.Forms
                                 UpdateObjectDetectionResultReviewTimingMemo();
                             }
                         }
-                        leftImageTabControl.SelectedTab =
+                        if (isObjectDetectionResultReviewMode) leftImageTabControl.SelectedTab =
                             objectDetectionDefectDisplayTabPages[ObjectDetectionDefectIntegratedDisplayIndex];
                         InvalidateObjectDetectionDefectIntegrationDisplay();
                     }
@@ -1482,6 +1529,15 @@ namespace IntegratedImageProcessingApp.Forms
 
                 ResultReviewMeasurementCalculationResult measurementCalculation =
                     await measurementTask;
+                if (parameter.VisionAutoEnabled)
+                {
+                    objectDetectionResultReviewStatusLabel.Text = "正在使用原始灰階 ROI 執行 VisionAuto 逐片檢測...";
+                    var size = measurementLargeSource == null ? measurementOriginalImage.Size :
+                        new Size(measurementLargeSource.Width, measurementLargeSource.Height);
+                    visionAutoRunResults = await RunInspectionWorker(() => InspectVisionParts(parameter, objects,
+                        measurementLargeSource, rect => measurementOriginalImage.Clone(rect, measurementOriginalImage.PixelFormat),
+                        size, false, cancellationToken), cancellationToken);
+                }
                 EnsureDetectionRecipeGenerationIsCurrent(
                     capturedRecipeGeneration,
                     cancellationToken);
@@ -1526,7 +1582,7 @@ namespace IntegratedImageProcessingApp.Forms
                     measurementDisplayMilliseconds;
                 UpdateObjectDetectionResultReviewTimingMemo();
                 StopObjectDetectionResultReviewTimingStage();
-                leftImageTabControl.SelectedTab = objectDetectionMeasurementTabPage;
+                if (isObjectDetectionResultReviewMode) leftImageTabControl.SelectedTab = objectDetectionMeasurementTabPage;
                 measurementDisplayStopwatch = Stopwatch.StartNew();
                 RefreshObjectDetectionMeasurementDisplay();
                 measurementDisplayStopwatch.Stop();
@@ -1543,18 +1599,23 @@ namespace IntegratedImageProcessingApp.Forms
                 objectDetectionResultReviewStatusLabel.Text =
                     BuildObjectDetectionResultReviewSummary(parameter, objects.Count);
                 objectDetectionResultReviewImageGeneration = imageContentGeneration;
-                CaptureObjectDetectionResultReviewSnapshot(parameter, definition, objects);
-                if (recordHistory)
-                {
-                    SaveManualObjectDetectionResultReviewHistory();
-                }
+                CaptureObjectDetectionResultReviewSnapshot(parameter, definition, objects,
+                    measurementLargeSource, measurementOriginalImage, rawVisionOnly);
+                bool historyOk = !recordHistory || source != InspectionRunSource.Manual ||
+                    await SaveManualObjectDetectionResultReviewHistory();
                 RestoreObjectDetectionResultReviewSnapshotDisplays();
                 objectDetectionResultReviewLastSuccessfulSettingsSignature =
                     currentSettingsSignature;
                 objectDetectionResultReviewLastSuccessfulParameterId = parameter.Id;
                 objectDetectionResultReviewLastSuccessfulImageGeneration = imageContentGeneration;
-                statusLabel.Text = parameter.DisplayName + " 結果確認完成";
-                PublishParameterResultReviewSnapshotToTcp();
+                if (historyOk) statusLabel.Text = parameter.DisplayName + " 結果確認完成";
+                if (source == InspectionRunSource.Manual)
+                    PublishInspectionResultToTcp(objectDetectionResultReviewSnapshot, Guid.NewGuid().ToString("N"), 0);
+                if (isInspectionOverviewActive &&
+                    System.Threading.Interlocked.CompareExchange(ref cameraInspectionFrameInFlight, 0, 0) == 0)
+                {
+                    RefreshInspectionOverview();
+                }
             }
             catch (Exception exception)
             {
@@ -1597,7 +1658,9 @@ namespace IntegratedImageProcessingApp.Forms
                 StopObjectDetectionResultReviewTimingStage();
                 objectDetectionResultReviewPendingDefinitionId = null;
                 objectDetectionResultReviewDefinitionCompletion = null;
+                activeInspectionExecutionSnapshot = null;
                 isObjectDetectionResultReviewRunning = false;
+                visionAutoRunResults = null;
                 SetObjectDetectionResultReviewControlsEnabled(true);
                 UpdateObjectDetectionResultReviewTimingMemo();
             }
@@ -1881,6 +1944,7 @@ namespace IntegratedImageProcessingApp.Forms
             ResultReviewMeasurementCalculationResult calculation,
             out long displayMilliseconds)
         {
+            latestReviewMeasurementRows = calculation.Rows;
             Stopwatch displayStopwatch = Stopwatch.StartNew();
             objectDetectionResultReviewMeasurementsGrid.Rows.Clear();
             objectDetectionResultReviewConditionsGrid.Rows.Clear();
@@ -1916,7 +1980,7 @@ namespace IntegratedImageProcessingApp.Forms
                         string.Equals(record.Mode, "Parallel", StringComparison.OrdinalIgnoreCase)
                             ? Math.Max(2, record.LineCount).ToString(CultureInfo.CurrentCulture) : "1",
                         string.Empty, string.Empty, string.Empty,
-                        IsObjectDetectionCameraPrecisionEnabled() ? "mm" : "px",
+                        IsCameraMillimeterConversionEnabled() ? "mm" : "px",
                         "無法量測：" + row.Error);
                 }
                 objectDetectionResultReviewMeasurementsGrid.Rows[rowIndex].Tag =
@@ -2192,6 +2256,15 @@ namespace IntegratedImageProcessingApp.Forms
         private Dictionary<int, ResultReviewDefectGrade>
             GetObjectDetectionResultReviewDefectObjectGrades()
         {
+            var parameter = GetObjectDetectionParameterForDisplay();
+            if (!isObjectDetectionResultReviewRunning && IsActiveObjectDetectionResultReviewSnapshot(parameter) &&
+                objectDetectionResultReviewSnapshot.Parameter != null)
+                return GetInspectionOverviewDefectGrades(objectDetectionResultReviewSnapshot);
+            return MergeVisionGrades(GetBuiltInResultReviewDefectGrades(), parameter, visionAutoRunResults);
+        }
+
+        private Dictionary<int, ResultReviewDefectGrade> GetBuiltInResultReviewDefectGrades()
+        {
             var grades = objectDetectionResultReviewGoodJudgementResults
                 .ToDictionary(
                     result => result.ObjectNumber,
@@ -2199,7 +2272,7 @@ namespace IntegratedImageProcessingApp.Forms
             var choice = objectDetectionResultReviewParameterComboBox == null
                 ? null
                 : objectDetectionResultReviewParameterComboBox.SelectedItem as ResultReviewParameterChoice;
-            ObjectDetectionParameterSettings parameter = choice == null ? null : choice.Parameter;
+            ObjectDetectionParameterSettings parameter = ResolveInspectionExecutionParameter(choice == null ? null : choice.Parameter);
             if (parameter == null ||
                 parameter.DefectInspectionRegions == null ||
                 !parameter.DefectInspectionRegions.Any(region => region != null &&
@@ -2212,6 +2285,8 @@ namespace IntegratedImageProcessingApp.Forms
             }
 
             EnsureObjectDetectionDefectCores(parameter);
+            ObjectDetectionFrequencyResult coverage1 = null, coverage2 = null;
+            var requiredCores = new List<ObjectDetectionDefectCoreResult>();
             bool hasEnabledAnalysis = false;
             foreach (ObjectDetectionDefectCoreSettings core in parameter.DefectDetectionCores
                 .Take(ObjectDetectionDefectCoreKeys.Length))
@@ -2233,14 +2308,14 @@ namespace IntegratedImageProcessingApp.Forms
                 {
                     return grades;
                 }
+                requiredCores.Add(coreResult);
             }
 
             if (IsObjectDetectionDefectFrequencyIntegrationRequired(parameter, 0))
             {
                 hasEnabledAnalysis = true;
-                ObjectDetectionFrequencyResult frequencyResult;
-                if (!TryGetCurrentObjectDetectionFrequencyResult(parameter, out frequencyResult) ||
-                    frequencyResult == null)
+                if (!TryGetCurrentObjectDetectionFrequencyResult(parameter, out coverage1) ||
+                    coverage1 == null)
                 {
                     return grades;
                 }
@@ -2249,9 +2324,8 @@ namespace IntegratedImageProcessingApp.Forms
             if (IsObjectDetectionDefectFrequencyIntegrationRequired(parameter, 1))
             {
                 hasEnabledAnalysis = true;
-                ObjectDetectionFrequencyResult frequencyResult;
-                if (!TryGetCurrentObjectDetectionFrequencyResult(parameter, out frequencyResult, 1) ||
-                    frequencyResult == null)
+                if (!TryGetCurrentObjectDetectionFrequencyResult(parameter, out coverage2, 1) ||
+                    coverage2 == null)
                 {
                     return grades;
                 }
@@ -2264,16 +2338,32 @@ namespace IntegratedImageProcessingApp.Forms
 
             HashSet<int> defectiveObjects = new HashSet<int>(
                 GetObjectDetectionDefectIntegrationGroups(parameter)
-                    .Where(group => group != null)
+                    .Where(group => group.Candidates.Any(candidate => !candidate.IsVisionAuto))
                     .Select(group => group.ObjectNumber));
+            ApplyObjectDefectGrades(grades, parameter, defectiveObjects, requiredCores, coverage1, coverage2);
+            return grades;
+        }
+
+        private void ApplyObjectDefectGrades(Dictionary<int, ResultReviewDefectGrade> grades,
+            ObjectDetectionParameterSettings parameter, HashSet<int> defectiveObjects,
+            List<ObjectDetectionDefectCoreResult> requiredCores,
+            ObjectDetectionFrequencyResult frequency1, ObjectDetectionFrequencyResult frequency2)
+        {
+            bool requireFrequency1 = IsObjectDetectionDefectFrequencyIntegrationRequired(parameter, 0);
+            bool requireFrequency2 = IsObjectDetectionDefectFrequencyIntegrationRequired(parameter, 1);
             foreach (int objectNumber in grades.Keys.ToList())
             {
-                grades[objectNumber] = defectiveObjects.Contains(objectNumber)
-                    ? ResultReviewDefectGrade.Ng
-                    : ResultReviewDefectGrade.A;
+                if (defectiveObjects.Contains(objectNumber))
+                {
+                    grades[objectNumber] = ResultReviewDefectGrade.Ng;
+                }
+                else if (requiredCores.All(core => core.InspectedPixelsByObject.ContainsKey(objectNumber)) &&
+                    (!requireFrequency1 || HasObjectDetectionFrequencyCoverage(frequency1, objectNumber)) &&
+                    (!requireFrequency2 || HasObjectDetectionFrequencyCoverage(frequency2, objectNumber)))
+                {
+                    grades[objectNumber] = ResultReviewDefectGrade.A;
+                }
             }
-
-            return grades;
         }
 
         private static Color GetObjectDetectionResultReviewDefectGradeColor(
@@ -2373,9 +2463,14 @@ namespace IntegratedImageProcessingApp.Forms
             ObjectDetectionParameterSettings parameter,
             int? selectedObjectNumber)
         {
+            if (!isObjectDetectionResultReviewRunning && IsActiveObjectDetectionResultReviewSnapshot(parameter))
+                parameter = objectDetectionResultReviewSnapshot.Parameter ?? parameter;
             objectDetectionResultReviewDefectsGrid.Rows.Clear();
             EnsureObjectDetectionDefectCores(parameter);
-            bool allRequiredResultsReady = true;
+            var grades = GetObjectDetectionResultReviewDefectObjectGrades();
+            var objectNumbers = selectedObjectNumber.HasValue
+                ? new[] { selectedObjectNumber.Value } : grades.Keys.ToArray();
+            string coverageReason = null;
             int totalComponents = 0;
             foreach (ObjectDetectionDefectCoreSettings core in parameter.DefectDetectionCores
                 .Take(ObjectDetectionDefectCoreKeys.Length))
@@ -2391,7 +2486,6 @@ namespace IntegratedImageProcessingApp.Forms
 
                 if (!core.DarkThresholdEnabled && !core.BrightThresholdEnabled)
                 {
-                    allRequiredResultsReady = false;
                     objectDetectionResultReviewDefectsGrid.Rows.Add(
                         GetObjectDetectionDefectCoreLabel(GetObjectDetectionDefectCoreIndex(core.CoreKey)),
                         "-", "-", "待設定", "至少啟用暗部或亮部門檻後，才能將此條件判為良品");
@@ -2401,7 +2495,6 @@ namespace IntegratedImageProcessingApp.Forms
                 ObjectDetectionDefectCoreResult result;
                 if (!TryGetObjectDetectionDefectCoreResult(parameter, core.CoreKey, out result))
                 {
-                    allRequiredResultsReady = false;
                     objectDetectionResultReviewDefectsGrid.Rows.Add(
                         GetObjectDetectionDefectCoreLabel(GetObjectDetectionDefectCoreIndex(core.CoreKey)),
                         "-", "-", "未完成", "請確認檢測範圍與平場校正值");
@@ -2412,15 +2505,22 @@ namespace IntegratedImageProcessingApp.Forms
                 int componentCount = selectedObjectNumber.HasValue
                     ? CountObjectDetectionResultReviewDefectComponents(result, selectedObjectNumber.Value)
                     : result.DetectedComponentCount;
+                bool covered = objectNumbers.Length > 0 && objectNumbers.All(result.InspectedPixelsByObject.ContainsKey);
+                string coverageNote = null;
+                if (!covered)
+                {
+                    coverageNote = selectedObjectNumber.HasValue ? "有效檢查像素為 0" : "有物件缺少有效檢查像素";
+                    coverageReason = coverageNote;
+                }
                 objectDetectionResultReviewDefectsGrid.Rows.Add(
                     GetObjectDetectionDefectCoreLabel(GetObjectDetectionDefectCoreIndex(core.CoreKey)),
                     componentCount,
                     selectedObjectNumber.HasValue ? (object)"-" : result.TotalElapsedMilliseconds,
-                    componentCount > 0 ? "檢出缺陷" : "未檢出",
+                    componentCount > 0 ? "檢出缺陷" : covered ? "未檢出" : "待確認",
                     (selectedObjectNumber.HasValue
                         ? "物件 " + selectedObjectNumber.Value.ToString("N0", CultureInfo.CurrentCulture) + "；"
                         : string.Empty) +
-                    "OpenCV 元件數：" + componentCount.ToString("N0", CultureInfo.CurrentCulture));
+                    (coverageNote ?? ("OpenCV 元件數：" + componentCount.ToString("N0", CultureInfo.CurrentCulture))));
             }
 
             if (parameter.DefectIntegrationIncludeFrequency ||
@@ -2452,20 +2552,21 @@ namespace IntegratedImageProcessingApp.Forms
                                 (cell.IsAnomaly || cell.IsNeighborAnomaly) &&
                                 (!selectedObjectNumber.HasValue ||
                                     cell.ObjectNumber == selectedObjectNumber.Value));
+                        bool covered = objectNumbers.Length > 0 && objectNumbers.All(
+                            number => HasObjectDetectionFrequencyCoverage(frequencyResult, number));
                         objectDetectionResultReviewDefectsGrid.Rows.Add(
                             "頻域異常",
                             anomalyCount,
                             selectedObjectNumber.HasValue
                                 ? (object)"-"
                                 : frequencyResult.TotalElapsedMilliseconds,
-                            anomalyCount > 0 ? "檢出異常格" : "未檢出",
+                            anomalyCount > 0 ? "檢出異常格" : covered ? "未檢出" : "待確認",
                             "能量異常 " + energyAnomalyCount.ToString("N0", CultureInfo.CurrentCulture) +
                             " 格；鄰格比較 " + neighborAnomalyCount.ToString("N0", CultureInfo.CurrentCulture) +
                             " 格；僅勾選納入頻域異常時才併入整合結果");
                     }
                     else
                     {
-                        allRequiredResultsReady = false;
                         objectDetectionResultReviewDefectsGrid.Rows.Add(
                             "頻域異常", "-", "-", "未完成", "目前影像的頻域分析尚未完成或已過期");
                     }
@@ -2506,38 +2607,41 @@ namespace IntegratedImageProcessingApp.Forms
                                 (cell.IsAnomaly || cell.IsNeighborAnomaly) &&
                                 (!selectedObjectNumber.HasValue ||
                                     cell.ObjectNumber == selectedObjectNumber.Value));
+                        bool covered = objectNumbers.Length > 0 && objectNumbers.All(
+                            number => HasObjectDetectionFrequencyCoverage(frequency2Result, number));
                         objectDetectionResultReviewDefectsGrid.Rows.Add(
                             "頻域異常二",
                             anomalyCount,
                             selectedObjectNumber.HasValue
                                 ? (object)"-"
                                 : frequency2Result.TotalElapsedMilliseconds,
-                            anomalyCount > 0 ? "檢出異常格" : "未檢出",
+                            anomalyCount > 0 ? "檢出異常格" : covered ? "未檢出" : "待確認",
                             "能量異常 " + energyAnomalyCount.ToString("N0", CultureInfo.CurrentCulture) +
                             " 格；鄰格比較 " + neighborAnomalyCount.ToString("N0", CultureInfo.CurrentCulture) +
                             " 格；僅勾選納入頻域異常二時才併入整合結果");
                     }
                     else
                     {
-                        allRequiredResultsReady = false;
                         objectDetectionResultReviewDefectsGrid.Rows.Add(
                             "頻域異常二", "-", "-", "未完成", "目前影像的第二組頻域分析尚未完成或已過期");
                     }
                 }
             }
 
-            bool hasClassifiableAnalysis = parameter.DefectDetectionCores
-                .Take(ObjectDetectionDefectCoreKeys.Length)
-                .Any(core => core != null && core.Enabled &&
-                    (core.DarkThresholdEnabled || core.BrightThresholdEnabled)) ||
-                IsObjectDetectionDefectFrequencyIntegrationRequired(parameter, 0) ||
-                IsObjectDetectionDefectFrequencyIntegrationRequired(parameter, 1);
-            if (!hasClassifiableAnalysis)
-            {
-                allRequiredResultsReady = false;
-            }
-
-            if (allRequiredResultsReady)
+            var visibleGrades = objectNumbers.Select(number =>
+                grades.TryGetValue(number, out var grade) ? grade : ResultReviewDefectGrade.Pending).ToArray();
+            var external = isObjectDetectionResultReviewRunning ? visionAutoRunResults :
+                IsActiveObjectDetectionResultReviewSnapshot(parameter) ? objectDetectionResultReviewSnapshot.VisionResults : null;
+            if (parameter.VisionAutoEnabled && external != null)
+                foreach (int number in objectNumbers)
+                {
+                    VisionPart part;
+                    if (external.TryGetValue(number, out part))
+                        objectDetectionResultReviewDefectsGrid.Rows.Add("VisionAuto 物件 " + number, part.Marks.Count,
+                            "-", part.Grade.ToString(), part.Description);
+                }
+            bool hasNg = visibleGrades.Contains(ResultReviewDefectGrade.Ng);
+            if (hasNg || (visibleGrades.Length > 0 && visibleGrades.All(grade => grade == ResultReviewDefectGrade.A)))
             {
                 IEnumerable<ObjectDetectionDefectIntegrationGroup> groups =
                     GetObjectDetectionDefectIntegrationGroups(parameter);
@@ -2546,7 +2650,7 @@ namespace IntegratedImageProcessingApp.Forms
                     : groups.Count();
                 objectDetectionResultReviewDefectsGrid.Rows.Add(
                     "整合結果", integratedCount, string.Empty,
-                    integratedCount > 0 ? "檢出缺陷" : "未檢出",
+                    hasNg ? "檢出缺陷" : "未檢出",
                     (selectedObjectNumber.HasValue
                         ? "物件 " + selectedObjectNumber.Value.ToString("N0", CultureInfo.CurrentCulture) + "；"
                         : "各條件合併後的缺陷群數；") +
@@ -2558,7 +2662,7 @@ namespace IntegratedImageProcessingApp.Forms
             else
             {
                 objectDetectionResultReviewDefectsGrid.Rows.Add(
-                    "整合結果", "-", string.Empty, "待確認", "尚有必要的缺陷檢測尚未完成");
+                    "整合結果", "-", string.Empty, "待確認", coverageReason ?? "尚有必要的缺陷檢測尚未完成");
             }
 
             ApplyObjectDetectionResultReviewVerdictStyles();
@@ -2608,7 +2712,8 @@ namespace IntegratedImageProcessingApp.Forms
                 parameter.GoodJudgementRules.Any(rule => rule != null && rule.Enabled);
             bool sizeFailed = objectDetectionResultReviewGoodJudgementResults.Any(result =>
                 result.Grade == ResultReviewGoodJudgementGrade.Ng);
-            bool sizeUnknown = !sizeHasRules || objectDetectionResultReviewGoodJudgementResults.Count == 0 ||
+            bool sizeUnknown = !sizeHasRules || objectCount == 0 ||
+                objectDetectionResultReviewGoodJudgementResults.Count != objectCount ||
                 objectDetectionResultReviewGoodJudgementResults.Any(result =>
                     result.Grade == ResultReviewGoodJudgementGrade.Pending);
             bool hasDefectConfig = parameter.DefectInspectionRegions != null &&
@@ -2617,23 +2722,12 @@ namespace IntegratedImageProcessingApp.Forms
                         parameter.ObjectDefinitionId, StringComparison.Ordinal) &&
                     region.Right > region.Left &&
                     region.Bottom > region.Top);
-            DataGridViewRow integratedRow = objectDetectionResultReviewDefectsGrid.Rows
-                .Cast<DataGridViewRow>()
-                .FirstOrDefault(row => string.Equals(
-                    Convert.ToString(row.Cells[0].Value, CultureInfo.CurrentCulture),
-                    "整合結果", StringComparison.Ordinal));
-            bool defectReady = integratedRow != null &&
-                !string.Equals(Convert.ToString(integratedRow.Cells[3].Value, CultureInfo.CurrentCulture),
-                    "待確認", StringComparison.Ordinal);
-            int integratedCount;
-            bool hasDefects = integratedRow != null &&
-                int.TryParse(Convert.ToString(integratedRow.Cells[1].Value, CultureInfo.InvariantCulture),
-                    NumberStyles.Integer, CultureInfo.InvariantCulture, out integratedCount) &&
-                integratedCount > 0;
-
-            string overall = sizeFailed || (defectReady && hasDefects) ? "不良" :
-                sizeHasRules && !sizeUnknown && hasDefectConfig && defectReady && !hasDefects
-                    ? "良品" : "待確認";
+            var defectGrades = GetObjectDetectionResultReviewDefectObjectGrades();
+            bool hasDefects = defectGrades.ContainsValue(ResultReviewDefectGrade.Ng);
+            bool defectUnknown = objectCount == 0 || defectGrades.Count != objectCount ||
+                defectGrades.ContainsValue(ResultReviewDefectGrade.Pending);
+            string overall = sizeFailed || hasDefects ? "不良" :
+                sizeUnknown || defectUnknown ? "待確認" : "良品";
             int aGradeCount = objectDetectionResultReviewGoodJudgementResults.Count(result =>
                 result.Grade == ResultReviewGoodJudgementGrade.A);
             int bGradeCount = objectDetectionResultReviewGoodJudgementResults.Count(result =>
@@ -2650,8 +2744,8 @@ namespace IntegratedImageProcessingApp.Forms
                 ngGradeCount.ToString(CultureInfo.CurrentCulture) + "/" +
                 pendingGradeCount.ToString(CultureInfo.CurrentCulture) +
                 "（" + (sizeFailed ? "NG" : sizeUnknown ? "待確認" : "符合") + "）" +
-                "　|　缺陷：" + (!hasDefectConfig ? "未設定檢測範圍" : !defectReady
-                    ? "待確認" : hasDefects ? "有缺陷" : "未檢出");
+                "　|　缺陷：" + (!hasDefectConfig ? "未設定檢測範圍" : hasDefects
+                    ? "有缺陷" : defectUnknown ? "待確認" : "未檢出");
         }
 
         private static string FormatObjectDetectionReviewValue(double value)
@@ -2694,7 +2788,10 @@ namespace IntegratedImageProcessingApp.Forms
 
         private bool IsObjectDetectionResultReviewUiAvailable()
         {
-            return isObjectDetectionResultReviewMode &&
+            // A hidden retained panel can accept run-owned result data. Navigation is
+            // not cancellation; rendering/tab selection remains guarded by page mode.
+            return !IsDisposed && !Disposing &&
+                (isObjectDetectionResultReviewMode || inspectionExecutionSettings.Value != null) &&
                 objectDetectionResultReviewPanel != null &&
                 !objectDetectionResultReviewPanel.IsDisposed &&
                 objectDetectionResultReviewStatusLabel != null &&
@@ -2723,6 +2820,7 @@ namespace IntegratedImageProcessingApp.Forms
 
         private ObjectDetectionParameterSettings GetObjectDetectionParameterForDisplay()
         {
+            if (inspectionExecutionSettings.Value != null) return ResolveInspectionExecutionParameter(null);
             if (isObjectDetectionResultReviewMode && objectDetectionResultReviewSnapshot != null)
             {
                 return objectDetectionResultReviewSnapshot.Parameter;
@@ -2905,7 +3003,9 @@ namespace IntegratedImageProcessingApp.Forms
         private void CaptureObjectDetectionResultReviewSnapshot(
             ObjectDetectionParameterSettings parameter,
             ObjectDefinitionSettings definition,
-            IList<ObjectDefinitionDetectedObject> objects)
+            IList<ObjectDefinitionDetectedObject> objects,
+            LargeImageSource measurementSource,
+            Bitmap measurementBitmap, bool rawVisionOnly)
         {
             if (parameter == null || definition == null || objects == null)
             {
@@ -2914,7 +3014,13 @@ namespace IntegratedImageProcessingApp.Forms
 
             var snapshot = new ObjectDetectionResultReviewSnapshot
             {
+                RecipeName = inspectionExecutionSettings.Value == null ? null : inspectionExecutionSettings.Value.RecipeName,
+                SourceSettings = inspectionExecutionSettings.Value == null ?
+                    (SystemParameterSettings)CloneObjectDetectionResultReviewModel(editableSystemParameters) : inspectionExecutionSettings.Value.Original,
+                ExecutionSettings = activeInspectionExecutionSnapshot ?? CaptureInspectionExecutionSettings(),
+                MeasurementRows = (List<ResultReviewMeasurementRowResult>)CloneObjectDetectionResultReviewModel(latestReviewMeasurementRows),
                 ParameterId = parameter.Id,
+                VisionResults = visionAutoRunResults,
                 ImagePath = objectDetectionResultReviewImagePath,
                 ImageContentGeneration = imageContentGeneration,
                 ImageSourceGeneration = System.Threading.Interlocked.CompareExchange(
@@ -2945,24 +3051,16 @@ namespace IntegratedImageProcessingApp.Forms
                 snapshot.SettingsSignature = CreateObjectDetectionResultReviewSettingsSignature(
                     snapshot.Parameter,
                     snapshot.Definition);
-                if (rightOriginalDisplayControl != null && rightOriginalDisplayControl.HasImage)
-                {
-                    if (rightOriginalDisplayControl.IsLargeImageMode)
-                    {
-                        snapshot.OriginalLargeSource =
-                            rightOriginalDisplayControl.GetSharedLargeImageSource();
-                    }
-                    else
-                    {
-                        snapshot.OriginalBitmap = rightOriginalDisplayControl.CloneImage();
-                    }
-                }
-                if (objectDetectionFlatFieldCorrectedLargeSource != null)
+                var run = inspectionExecutionSettings.Value;
+                if (run != null && run.InputFile != null) snapshot.OriginalFile = run.InputFile.Retain();
+                if (measurementSource != null) snapshot.OriginalLargeSource = measurementSource.AddReference();
+                else if (measurementBitmap != null) snapshot.OriginalBitmap = (Bitmap)measurementBitmap.Clone();
+                if (!rawVisionOnly && objectDetectionFlatFieldCorrectedLargeSource != null)
                 {
                     snapshot.CorrectedLargeSource =
                         objectDetectionFlatFieldCorrectedLargeSource.AddReference();
                 }
-                else if (objectDetectionFlatFieldPreviewDisplayControl != null &&
+                else if (!rawVisionOnly && objectDetectionFlatFieldPreviewDisplayControl != null &&
                     objectDetectionFlatFieldPreviewDisplayControl.HasImage &&
                     !objectDetectionFlatFieldPreviewDisplayControl.IsLargeImageMode)
                 {
@@ -3060,6 +3158,11 @@ namespace IntegratedImageProcessingApp.Forms
 
             var snapshot = new ObjectDetectionResultReviewSnapshot
             {
+                RecipeName = inspectionExecutionSettings.Value == null ? null : inspectionExecutionSettings.Value.RecipeName,
+                SourceSettings = inspectionExecutionSettings.Value == null ?
+                    (SystemParameterSettings)CloneObjectDetectionResultReviewModel(editableSystemParameters) : inspectionExecutionSettings.Value.Original,
+                ExecutionSettings = activeInspectionExecutionSnapshot ?? CaptureInspectionExecutionSettings(),
+                MeasurementRows = new List<ResultReviewMeasurementRowResult>(),
                 ImagePath = imagePath,
                 ParameterId = parameter == null ? null : parameter.Id,
                 Parameter = parameter == null
@@ -3105,7 +3208,7 @@ namespace IntegratedImageProcessingApp.Forms
                 if (snapshot.OriginalLargeSource == null && snapshot.OriginalBitmap == null &&
                     File.Exists(imagePath))
                 {
-                    snapshot.OriginalLargeSource = await Task.Run(
+                    snapshot.OriginalLargeSource = await RunInspectionWorker(
                         () => new LargeImageSource(imagePath));
                 }
 
@@ -3233,10 +3336,12 @@ namespace IntegratedImageProcessingApp.Forms
             ImageDisplayControl[] defectDisplays = GetAllObjectDetectionDefectDisplayControls();
             for (int index = 0; index < defectDisplays.Length; index++)
             {
+                bool showRawVision = index == ObjectDetectionDefectIntegratedDisplayIndex && snapshot.VisionResults != null &&
+                    snapshot.CorrectedLargeSource == null && snapshot.CorrectedBitmap == null;
                 SetObjectDetectionResultReviewBaseImage(
                     defectDisplays[index],
-                    snapshot.CorrectedLargeSource,
-                    snapshot.CorrectedBitmap);
+                    showRawVision ? snapshot.OriginalLargeSource : snapshot.CorrectedLargeSource,
+                    showRawVision ? snapshot.OriginalBitmap : snapshot.CorrectedBitmap);
                 if (snapshot.DefectViewStates != null && index < snapshot.DefectViewStates.Length)
                 {
                     defectDisplays[index].ApplyViewState(snapshot.DefectViewStates[index]);
@@ -3262,7 +3367,7 @@ namespace IntegratedImageProcessingApp.Forms
             }
             objectDetectionFlatFieldPreviewWidth = snapshot.ImageWidth;
             objectDetectionFlatFieldPreviewHeight = snapshot.ImageHeight;
-            objectDetectionFlatFieldPreviewIsCorrected = true;
+            objectDetectionFlatFieldPreviewIsCorrected = snapshot.CorrectedLargeSource != null || snapshot.CorrectedBitmap != null;
             objectDetectionFlatFieldCorrectedImageGeneration = imageSourceGeneration;
             objectDetectionFlatFieldPreviewImageGeneration = imageSourceGeneration;
             objectDetectionDefectDisplayParameterId = snapshot.ParameterId;
@@ -3297,9 +3402,7 @@ namespace IntegratedImageProcessingApp.Forms
         {
             ObjectDetectionResultReviewSnapshot snapshot = objectDetectionResultReviewSnapshot;
             objectDetectionResultReviewSnapshot = null;
-            isParameterResultReviewSnapshotForTcp = false;
-            parameterResultReviewTcpResultId = null;
-            parameterResultReviewTcpResultAtUtc = null;
+            if (!isInspectionHistoryRerunActive) latestPublishedInspectionResult = null;
             if (snapshot != null)
             {
                 snapshot.Dispose();
